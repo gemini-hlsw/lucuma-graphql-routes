@@ -11,6 +11,7 @@ import clue.model.json.given
 import grackle.Mapping
 import io.circe.parser.decode
 import io.opentelemetry.api.common.AttributeKey as JAttributeKey
+import io.opentelemetry.api.trace.SpanKind
 import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.sdk.trace.data.SpanData
 import munit.CatsEffectSuite
@@ -65,6 +66,14 @@ class ConnectionTracingSuite extends CatsEffectSuite:
         .find(_.getName == "query")
         .getOrElse(fail(s"no query span in ${spans.map(_.getName)}"))
       assertEquals(op.getAttributes.get(OperationId), "op-1")
+
+  // No server span from http4s encloses a web-socket operation, so the root span is the server span.
+  test("The root span of a web-socket operation is a server span."):
+    spansOf(subscribe("op-1", "query { echo(s: \\\"a\\\") }")).map: spans =>
+      val op = spans
+        .find(_.getName == "query")
+        .getOrElse(fail(s"no query span in ${spans.map(_.getName)}"))
+      assertEquals(op.getKind, SpanKind.SERVER)
 
   test("The enclosing span does not get the operation id."):
     spansOf(subscribe("op-1", "query { echo(s: \\\"a\\\") }")).map: spans =>

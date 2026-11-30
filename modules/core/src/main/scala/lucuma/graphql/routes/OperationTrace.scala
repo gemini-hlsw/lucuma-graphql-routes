@@ -26,6 +26,7 @@ import org.typelevel.otel4s.semconv.attributes.ExceptionAttributes.ExceptionMess
 import org.typelevel.otel4s.semconv.attributes.ExceptionAttributes.ExceptionType
 import org.typelevel.otel4s.semconv.experimental.attributes.GraphqlExperimentalAttributes.*
 import org.typelevel.otel4s.trace.Span
+import org.typelevel.otel4s.trace.SpanKind
 import org.typelevel.otel4s.trace.StatusCode
 import org.typelevel.otel4s.trace.Tracer
 
@@ -321,7 +322,8 @@ private[routes] object OperationTrace {
 
   /**
    * Starts the root span. `clientOperationId` also goes on each subscription event span. `parses`
-   * runs at most once.
+   * runs at most once. `kind` is `Server` if no server span of the transport encloses the root
+   * span, as over a web socket.
    */
   def start[F[_]: {Temporal as F, Tracer as T}](
     metrics:           GraphQLMetrics[F],
@@ -329,7 +331,8 @@ private[routes] object OperationTrace {
     document:          String,
     operationName:     Option[String],
     clientOperationId: Option[String],
-    parses:            String => Boolean
+    parses:            String => Boolean,
+    kind:              SpanKind
   ): F[OperationTrace[F]] =
     val hash = hashAttribute(document)
     // The conventions omit an empty operation name. Compilation still gets the name as sent.
@@ -337,7 +340,7 @@ private[routes] object OperationTrace {
     val root = List(ProcessingType(ProcessingTypeValue.Request), hash) ++ name ++ ctx.attributes ++ OperationIdKey.maybe(clientOperationId)
     for
       startedAt <- F.monotonic
-      span      <- T.spanBuilder(RootSpanName).addAttributes(root).build.startUnmanaged
+      span      <- T.spanBuilder(RootSpanName).withSpanKind(kind).addAttributes(root).build.startUnmanaged
       state     <- Ref.of[F, State](State())
     yield new OperationTrace(
       metrics,

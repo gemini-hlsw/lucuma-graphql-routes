@@ -26,6 +26,7 @@ import org.http4s.ParseResult
 import org.http4s.headers.Authorization
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.syntax.*
+import org.typelevel.otel4s.trace.SpanKind
 import org.typelevel.otel4s.trace.Tracer
 
 import scala.concurrent.duration.*
@@ -311,8 +312,9 @@ object Connection {
             (send(Reply.Send(Error(id, mkGraphqlErrors(err)))) >> trace.end).as(none[GraphQLWSError])
         }.onError { case _ => trace.end }
 
+      // No server span of the HTTP server encloses the operation, so the root span is the server span.
       val action: F[Option[GraphQLWSError]] =
-        service.startRequest(ctx, document, name, id.some).flatMap(run)
+        service.startRequest(ctx, document, name, id.some, SpanKind.Server).flatMap(run)
 
       // Re-parents server spans on the remote context in `extensions`, if any.
       joinRemote(request.extensions)(action)

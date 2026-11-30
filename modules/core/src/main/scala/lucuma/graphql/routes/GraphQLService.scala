@@ -20,6 +20,7 @@ import io.circe.JsonObject
 import org.typelevel.otel4s.AttributeKey
 import org.typelevel.otel4s.metrics.Meter
 import org.typelevel.otel4s.semconv.experimental.attributes.GraphqlExperimentalAttributes.*
+import org.typelevel.otel4s.trace.SpanKind
 import org.typelevel.otel4s.trace.Tracer
 
 import scala.concurrent.duration.*
@@ -109,15 +110,17 @@ final class GraphQLService[F[_]: {Temporal as F, Tracer}] private[routes] (
 
   /**
    * Starts the root span of a request. The caller must call `OperationTrace.end`.
-   * `clientOperationId` is the id from a web-socket client.
+   * `clientOperationId` is the id from a web-socket client. Over HTTP, the root span is `Internal`,
+   * because the span of the HTTP server is the server span.
    */
   private[routes] def startRequest(
     ctx:               RequestContext,
     document:          String,
     operationName:     Option[String],
-    clientOperationId: Option[String] = None
+    clientOperationId: Option[String] = None,
+    kind:              SpanKind = SpanKind.Internal
   ): F[OperationTrace[F]] =
-    OperationTrace.start(metrics, ctx, document, operationName, clientOperationId, parses)
+    OperationTrace.start(metrics, ctx, document, operationName, clientOperationId, parses, kind)
 
   /** Runs `use` in a new request, and ends the request after `use`. */
   private[routes] def request[A](
