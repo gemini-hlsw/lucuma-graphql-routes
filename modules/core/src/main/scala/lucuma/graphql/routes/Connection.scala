@@ -18,12 +18,9 @@ import clue.model.GraphQLRequest
 import clue.model.StreamingMessage.*
 import clue.model.StreamingMessage.FromClient.*
 import clue.model.StreamingMessage.FromServer.*
-import fs2.Stream
 import grackle.Operation
 import grackle.QueryCompiler.IntrospectionLevel
-import grackle.Result
 import grackle.Result.*
-import io.circe.Json
 import io.circe.JsonObject
 import org.http4s.ParseResult
 import org.http4s.headers.Authorization
@@ -293,31 +290,31 @@ object Connection {
       val name     = request.operationName
       val ctx      = state.context
 
-      // A subscription is its own event stream. A query or a mutation is a one-element stream.
-      def events(op: Operation): Stream[F, Result[Json]] =
-        if (service.isSubscription(op)) service.subscribe(ctx, op, document, name)
-        else Stream.eval(service.query(ctx, op, document, name))
+      // The root span ends with the operation, so it covers a whole subscription.
+      def add(trace: OperationTrace[F], op: Operation): F[Option[GraphQLWSError]] =
+        state.subscriptions
+          .add(id, service.events(trace, op), trace.end)
+          .flatMap: added =>
+            if added then none[GraphQLWSError].pure[F]
+            else
+              trace
+                .endWithError(OperationTrace.OperationIdInUse, s"Operation id $id is already in use.")
+                .as(GraphQLWSError.SubscriberAlreadyExists(id).some)
 
-      // The span of every client operation carries the id of the operation and the context's attributes.
-      def add(op: Operation): F[Option[GraphQLWSError]] =
-        T.withCurrentSpanOrNoop: span =>
-          span.addAttributes(ctx.attributes.added("connection.fromclient.id", id)) >>
-            state.subscriptions
-              .add(id, events(op))
-              .map: added =>
-                Option.unless(added)(GraphQLWSError.SubscriberAlreadyExists(id))
+      def run(trace: OperationTrace[F]): F[Option[GraphQLWSError]] =
+        service.parse(trace, request.variables, level).flatMap {
+          case Success(op)        => add(trace, op)
+          case Warning(_, op)     => add(trace, op) // Warnings on start are lost
+          case Failure(ps)        =>
+            (send(Reply.Send(Error(id, mkGraphqlErrors(ps)))) >> trace.end).as(none[GraphQLWSError])
+          case InternalError(err) =>
+            (send(Reply.Send(Error(id, mkGraphqlErrors(err)))) >> trace.end).as(none[GraphQLWSError])
+        }.onError { case _ => trace.end }
 
       val action: F[Option[GraphQLWSError]] =
-        service.parse(ctx, document, name, request.variables, level).flatMap {
-          case Success(op)        => add(op)
-          case Warning(_, op)     => add(op) // n.b. warnings on start are lost
-          case Failure(ps)        =>
-            send(Reply.Send(Error(id, mkGraphqlErrors(ps)))).as(none[GraphQLWSError])
-          case InternalError(err) =>
-            send(Reply.Send(Error(id, mkGraphqlErrors(err)))).as(none[GraphQLWSError])
-        }
+        service.startRequest(ctx, document, name, id.some).flatMap(run)
 
-      // Re-parent server spans on the client's remote context, if `extensions` carries one.
+      // Re-parents server spans on the remote context in `extensions`, if any.
       joinRemote(request.extensions)(action)
     }
 

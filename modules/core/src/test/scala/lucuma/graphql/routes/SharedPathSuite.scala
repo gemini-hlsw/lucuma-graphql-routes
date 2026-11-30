@@ -18,7 +18,7 @@ import org.typelevel.ci.*
 class SharedPathSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(PingMapping)
+    TestService(PingMapping)
 
   override def routesConfig: RoutesConfig =
     RoutesConfig(graphQLPath = "graphql", wsPath = "graphql", playgroundPath = "graphql")

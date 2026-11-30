@@ -8,6 +8,8 @@ libraryDependencies += "edu.gemini" %% "lucuma-graphql-routes" % <version>
 
 The `HttpRoutes` that this library builds run one `GraphQLService` for the life of the server. An `Authenticator` turns the credentials of a request into an `Auth` result. Build the service once, build the authenticator, and pass both to `Routes.forService`.
 
+A `Tracer[F]` and a `Meter[F]` from [otel4s](https://typelevel.org/otel4s/) must be in scope to build the service. If you do not collect metrics, use `Meter.noop[F]`.
+
 A service with no authentication:
 
 ```scala
@@ -70,7 +72,39 @@ your authenticator returns.
 
 ## Tracing
 
-This library uses [otel4s](https://typelevel.org/otel4s/) for OpenTelemetry tracing. A `Tracer[F]` must be in scope when constructing routes. Each operation produces a `graphql` span with `graphql.document`, `graphql.operation.type`, and `graphql.operation.name` semconv attributes.
+This library uses [otel4s](https://typelevel.org/otel4s/) for OpenTelemetry tracing. A `Tracer[F]` must be in scope when constructing routes. The spans follow the proposed GraphQL semantic conventions ([semantic-conventions#3515](https://github.com/open-telemetry/semantic-conventions/pull/3515)). The proposal is in development, so the spans can change with it.
+
+Each operation produces this span tree:
+
+```
+query | mutation | subscription      graphql.processing.type = request
+├── GraphQL Document Validation      graphql.processing.type = validate
+├── GraphQL Operation Execution      graphql.processing.type = execute (queries and mutations)
+└── GraphQL Subscription Event       graphql.processing.type = subscription_event (one per result)
+```
+
+- The root span starts as `GraphQL Operation`, and takes the operation type as name once the document compiles. Over a web socket, it lasts as long as the subscription.
+- The root span has `graphql.operation.type`, `graphql.operation.name` (if not empty), `graphql.document.hash` (`sha256:<hex>`), and the `RequestContext` attributes. Over a web socket, it also has `connection.fromclient.id`.
+- The full document goes in `graphql.document.full` only on an internal error, or when the operation runs for `slowQueryAfter` or longer.
+- Grackle parsing, validation and variable coercing are in one validation span.
+- Each GraphQL error is a `graphql.error` event, with at most 10 events per span. An event has `graphql.error.message`, and `graphql.document.locations`, `graphql.field.path` and `graphql.error.code` if the error has them. Errors caused by an exception also have `exception.type` and `exception.message`.
+- A span with errors has status `Error`, `graphql.error.count` and `error.type`. The `error.type` is the `code` of the first error, else `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_FAILED`, `GRAPHQL_EXECUTION_FAILED`, or the exception class name.
+- Subscription event errors go on the event span. The event span has `graphql.subscription.id`, the client operation id.
+- Errors that end a subscription also fail the root span. Raised exceptions go on the root span.
+- An HTTP route rejection, for example a subscription over HTTP, is a root span error with `error.type` `GRAPHQL_OPERATION_NOT_SUPPORTED`.
+- A web-socket operation with an active id is a root span error with `error.type` `GRAPHQL_OPERATION_ID_IN_USE`. The connection closes with code 4409.
+
+## Metrics
+
+The service records three metrics from the same proposal, with the attributes `graphql.operation.type` (once the document compiles) and `error.type` (on error). The proposal makes `graphql.operation.name` opt-in, because clients can send any name. This library does not record it.
+
+| Metric                                | Instrument               | Value                                                                                         |
+| ------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------- |
+| `graphql.server.request.duration`     | Histogram, `s`           | Duration of the root span. For subscriptions, until they end.                                 |
+| `graphql.server.request.active`       | UpDownCounter, `{request}` | Compiled requests that have not ended. Has `graphql.operation.type` only.                   |
+| `graphql.server.response.error_count` | Histogram, `{error}`     | Number of errors in a response. Subscriptions record one value per event.                     |
+
+Duration buckets run from 5 ms to 1 hour, to fit subscriptions.
 
 Trace context propagation differs by transport:
 

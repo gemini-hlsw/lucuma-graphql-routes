@@ -17,7 +17,7 @@ import scala.concurrent.duration.*
 class SubscriptionCompleteSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(TestMapping)
+    TestService(TestMapping)
 
   test("server sends Complete when the source stream ends, and a later client Complete is a no-op"):
     // The client sends no `complete` before the stream ends, so the stream can only end because

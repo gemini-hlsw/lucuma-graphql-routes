@@ -30,7 +30,7 @@ class AuthResolverSuite extends CatsEffectSuite:
   given Tracer[IO] = Tracer.noop[IO]
 
   private lazy val service: GraphQLService[IO] =
-    GraphQLService.unvalidated[IO](TestMapping)
+    TestService(TestMapping)
 
   private def resolver(auth: Authenticator[IO], policy: AnonymousPolicy): AuthResolver[IO] =
     given Logger[IO] = TestingLogger.impl[IO]()

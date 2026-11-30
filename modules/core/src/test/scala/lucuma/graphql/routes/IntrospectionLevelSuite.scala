@@ -15,7 +15,7 @@ import BaseSuite.ClientOption.*
 class IntrospectionLevelSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(TestMapping)
+    TestService(TestMapping)
 
   override def routesConfig: RoutesConfig =
     RoutesConfig(introspection = IntrospectionLevel.Disabled)
@@ -48,7 +48,7 @@ object TypenameMapping extends CirceMapping[IO]:
 class TypenameOnlySuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(TypenameMapping)
+    TestService(TypenameMapping)
 
   override def routesConfig: RoutesConfig =
     RoutesConfig(introspection = IntrospectionLevel.TypenameOnly)

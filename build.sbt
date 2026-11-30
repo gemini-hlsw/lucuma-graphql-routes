@@ -16,7 +16,7 @@ val otel4sVersion              = "1.2.0"
 enablePlugins(NoPublishPlugin)
 
 ThisBuild / tlVersionIntroduced := Map("3" -> "0.3.3")
-ThisBuild / tlBaseVersion       := "0.17"
+ThisBuild / tlBaseVersion       := "0.18"
 ThisBuild / scalaVersion        := "3.9.0"
 ThisBuild / crossScalaVersions  := Seq("3.9.0")
 
@@ -33,7 +33,9 @@ lazy val core = project
       "org.http4s"    %% "http4s-circe"                % http4sVersion,
       "org.http4s"    %% "http4s-dsl"                  % http4sVersion,
       "org.http4s"    %% "http4s-server"               % http4sVersion,
+      "org.typelevel" %% "otel4s-core-metrics"         % otel4sVersion,
       "org.typelevel" %% "otel4s-core-trace"           % otel4sVersion,
+      "org.typelevel" %% "otel4s-semconv"              % otel4sVersion,
       "org.typelevel" %% "otel4s-semconv-experimental" % otel4sVersion,
       "org.typelevel" %% "grackle-core"                % grackleVersion,
       "org.typelevel" %% "log4cats-core"               % log4catsVersion,

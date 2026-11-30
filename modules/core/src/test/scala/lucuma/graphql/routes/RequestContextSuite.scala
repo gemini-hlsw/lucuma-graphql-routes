@@ -54,7 +54,7 @@ object ContextMapping extends CirceMapping[IO]:
 class RequestContextSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(ContextMapping)
+    TestService(ContextMapping)
 
   override def authenticator: Authenticator[IO] =
     Authenticator[IO]:

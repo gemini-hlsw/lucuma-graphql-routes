@@ -18,7 +18,7 @@ import org.typelevel.ci.*
 class QueryMethodSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(GetMutationMapping)
+    TestService(GetMutationMapping)
 
   private val Vary = ci"Vary"
 

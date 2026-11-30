@@ -21,7 +21,7 @@ import org.http4s.headers.Authorization
 class AnonymousSuite extends BaseSuite:
   import BaseSuite.ClientOption.*
 
-  val graphQLService: GraphQLService[IO] = GraphQLService.unvalidated[IO](TestMapping)
+  val graphQLService: GraphQLService[IO] = TestService(TestMapping)
 
   // "bob" is a user. Any other token is a refusal. No token means anonymous.
   override def authenticator: Authenticator[IO] =
@@ -90,7 +90,7 @@ class AnonymousSuite extends BaseSuite:
   // The HTTP tests above cover the query type. These tests cover the mutation and the subscription
   // root types directly, because the mapping lists the root types one by one.
   private lazy val introspectionOnly: GraphQLService[IO] =
-    GraphQLService.unvalidated[IO](IntrospectionMapping[IO](TestMapping.schema))
+    TestService(IntrospectionMapping[IO](TestMapping.schema))
 
   // Compiles the document with the introspection mapping and asserts the message of the refusal.
   private def assertRejects(query: String, message: String): IO[Unit] =

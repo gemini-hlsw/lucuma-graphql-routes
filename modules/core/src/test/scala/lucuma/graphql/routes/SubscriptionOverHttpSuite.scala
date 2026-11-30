@@ -18,7 +18,7 @@ import scala.concurrent.duration.*
 class SubscriptionOverHttpSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(TestMapping)
+    TestService(TestMapping)
 
   private val query = "subscription { ticks }"
 

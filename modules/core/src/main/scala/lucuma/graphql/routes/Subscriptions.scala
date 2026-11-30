@@ -30,10 +30,16 @@ trait Subscriptions[F[_]] {
    *   client-provided id for the operation
    * @param events
    *   stream of Either errors or Json results that the operation produces
+   * @param onEnd
+   *   runs when the operation ends: its stream ends, fails or is cancelled. Does not run if the id
+   *   is in use. Must be idempotent, because a cancellation can run it twice.
    * @return
    *   true if the event stream started, false if the id is already in use. The caller decides what
    *   a duplicate id means for the connection.
    */
+  def add(id: String, events: Stream[F, Result[Json]], onEnd: F[Unit]): F[Boolean]
+
+  /** Like the other `add`, with no `onEnd`. */
   def add(id: String, events: Stream[F, Result[Json]]): F[Boolean]
 
   /**
@@ -58,12 +64,15 @@ object Subscriptions {
    *   up exists.
    * @param errorSent
    *   True once an `error` message went to the client for this id.
+   * @param onEnd
+   *   Runs when the operation ends. Must be idempotent, because it can run twice.
    */
   private final class Subscription[F[_]: FlatMap](
     val fiber:     Deferred[F, Fiber[F, Throwable, Unit]],
-    val errorSent: Ref[F, Boolean]
+    val errorSent: Ref[F, Boolean],
+    val onEnd:     F[Unit]
   ) {
-    val stop: F[Unit] = fiber.get.flatMap(_.cancel)
+    val stop: F[Unit] = fiber.get.flatMap(_.cancel) >> onEnd
   }
 
   def apply[F[_]: {Concurrent, Logger as L}](
@@ -131,10 +140,13 @@ object Subscriptions {
             }
 
         override def add(id: String, events: Stream[F, Result[Json]]): F[Boolean] =
+          add(id, events, Concurrent[F].unit)
+
+        override def add(id: String, events: Stream[F, Result[Json]], onEnd: F[Unit]): F[Boolean] =
           (for {
             errorSent   <- Ref[F].of(false)
             fiberD      <- Deferred[F, Fiber[F, Throwable, Unit]]
-            entry        = new Subscription(fiberD, errorSent)
+            entry        = new Subscription(fiberD, errorSent, onEnd)
             removeOwn    = subscriptions.modify: m =>
                              if (m.get(id).exists(_ eq entry)) (m.removed(id), true)
                              else (m, false)
@@ -149,6 +161,8 @@ object Subscriptions {
             // The stream waits for its own fiber, so it cannot end before its map entry
             // exists. A natural end sends `complete` and a failure sends a terminal `error`.
             // Cancellation sends nothing, because the canceller decides what the client gets.
+            // `onEnd` wraps the whole effect, so it also runs if the fiber is cancelled before fs2
+            // registers the finalizers of `events`.
             subscription = (Stream.exec(fiberD.get.void) ++
                              events.through(replySink(id, errorSent, removeOwn)))
                              .onFinalizeCase {
@@ -158,6 +172,7 @@ object Subscriptions {
                              }
                              .compile
                              .drain
+                             .guarantee(onEnd)
             result      <- insertAndStart(id, entry, subscription)
           } yield result).uncancelable
 

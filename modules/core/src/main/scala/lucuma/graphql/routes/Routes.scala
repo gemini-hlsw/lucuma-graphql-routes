@@ -272,42 +272,38 @@ class HttpRouteHandler[F[_]: {Temporal, Tracer}](
 
   // The specification asks for status 400 when the GraphQL document does not parse, and status
   // 422 when the document parses but the server cannot process the request.
-  private def parseFailureStatus(document: String): Status =
-    if service.parses(document) then UnprocessableContent else BadRequest
+  private def parseFailureStatus(trace: OperationTrace[F]): Status =
+    if trace.documentParses.value then UnprocessableContent else BadRequest
 
-  // Returns a 422 Unprocessable Content response with a well-formed GraphQL JSON error body.
-  // Used by both HTTP handlers to reject subscription operations.
-  private def subscriptionRejection: F[Response[F]] =
-    errorResponse(
-      UnprocessableContent,
-      "Subscription operations are not supported over HTTP. Use the WebSocket transport."
-    )
+  // Rejects an operation the request method does not allow. Responds with a GraphQL JSON error
+  // body, and records the message in the trace.
+  private final case class Rejection(status: Status, message: String, headers: Headers = Headers.empty)
+
+  private def reject(trace: OperationTrace[F], r: Rejection): F[Response[F]] =
+    trace.reject(r.message) >> errorResponse(r.status, r.message).map(_.transformHeaders(_ ++ r.headers))
+
+  // 422 for subscription over HTTP, on every method
+  private val subscriptionRejection: Rejection =
+    Rejection(UnprocessableContent, "Subscription operations are not supported over HTTP. Use the WebSocket transport.")
 
   // 405 for mutation on GET
-  private def getMutationRejection: F[Response[F]] =
-    errorResponse(
+  private val getMutationRejection: Rejection =
+    Rejection(
       MethodNotAllowed,
-      "Mutation operations are not supported on a GET request. Use a POST request."
-    ).map(_.putHeaders(Allow(Method.POST)))
-
-  // 422 for mutation on QUERY
-  private def queryMutationRejection: F[Response[F]] =
-    errorResponse(
-      UnprocessableContent,
-      "Mutation operations are not supported on a QUERY request. Use a POST request."
+      "Mutation operations are not supported on a GET request. Use a POST request.",
+      Headers(Allow(Method.POST))
     )
 
-  // If a rejection is given and the parsed operation is a mutation, return the rejection.
-  // Otherwise invoke `proceed`. Both Success and Warning carry an Operation value.
-  private def rejectMutation(
-    parsed:    Result[Operation],
-    rejection: Option[F[Response[F]]]
-  )(proceed: => F[Response[F]]): F[Response[F]] =
-    (parsed, rejection) match {
-      case (Result.Success(op), Some(r)) if service.isMutation(op)    => r
-      case (Result.Warning(_, op), Some(r)) if service.isMutation(op) => r
-      case _                                                           => proceed
-    }
+  // 422 for mutation on QUERY
+  private val queryMutationRejection: Rejection =
+    Rejection(UnprocessableContent, "Mutation operations are not supported on a QUERY request. Use a POST request.")
+
+  // Subscriptions are always rejected. Mutations are rejected if the method has a
+  // `mutationRejection`. Success and Warning both carry an Operation.
+  private def rejectionFor(parsed: Result[Operation], mutationRejection: Option[Rejection]): Option[Rejection] =
+    parsed.toOption.flatMap: op =>
+      if service.isSubscription(op) then subscriptionRejection.some
+      else mutationRejection.filter(_ => service.isMutation(op))
 
   // The specification treats an error that execution raises as a field error. The response to a
   // field error must have a `data` entry and a 2xx status. A bare failure carries no value, so
@@ -322,24 +318,26 @@ class HttpRouteHandler[F[_]: {Temporal, Tracer}](
   // operation, so its status comes from the document. A failure of the execution stage is a
   // field error, which gives a 2xx status with a null `data` entry.
   private def execute(
-    parsed:   Result[Operation],
-    document: String
+    parsed: Result[Operation],
+    trace:  OperationTrace[F]
   )(run: Operation => F[Result[Json]]): F[Response[F]] =
     parsed match {
-      case f: Result.Failure => toResponse(f, parseFailureStatus(document))
+      case f: Result.Failure => toResponse(f, parseFailureStatus(trace))
       case _                 => parsed.flatTraverse(run).flatMap(executionResponse)
     }
 
-  // If the parsed operation is a subscription, return a 422 rejection immediately.
-  // Otherwise invoke `proceed`.  Both Success and Warning carry an Operation value.
-  private def rejectSubscription(
-    parsed: Result[Operation]
-  )(proceed: => F[Response[F]]): F[Response[F]] =
-    parsed match {
-      case Result.Success(op) if service.isSubscription(op)    => subscriptionRejection
-      case Result.Warning(_, op) if service.isSubscription(op) => subscriptionRejection
-      case _                                                    => proceed
-    }
+  // Compiles and runs a request under one root span, joined to the remote context in `extensions`.
+  private def run(
+    query:             String,
+    op:                Option[String],
+    vars:              Option[JsonObject],
+    exts:              Option[JsonObject],
+    mutationRejection: Option[Rejection]
+  ): F[Response[F]] =
+    joinRemote(exts):
+      service.request(context, query, op): trace =>
+        service.parse(trace, vars, level).flatMap: parsed =>
+          rejectionFor(parsed, mutationRejection).fold(execute(parsed, trace)(service.query(trace, _)))(reject(trace, _))
 
   def oneOffGet(
     query: String,
@@ -352,15 +350,8 @@ class HttpRouteHandler[F[_]: {Temporal, Tracer}](
       // GraphQL-over-HTTP request. The specification asks for status 422. The response reports
       // the errors of both parameters.
       errors => errorResponse(UnprocessableContent, errors.map(_.sanitized)),
-      (vars, exts) =>
-        joinRemote(exts)(service.parse(context, query, op, vars, level)).flatMap: parsed =>
-          rejectSubscription(parsed) {
-            // Per the GraphQL over HTTP spec, GET requests MUST NOT execute mutations.
-            rejectMutation(parsed, getMutationRejection.some) {
-              // Re-parent server spans on the remote context in `extensions`, as POST does.
-              execute(parsed, query)(p => joinRemote(exts)(service.query(context, p, query, op)))
-            }
-          }
+      // GET must not execute mutations, per the GraphQL over HTTP spec.
+      (vars, exts) => run(query, op, vars, exts, getMutationRejection.some)
     )
 
   def oneOffPost(req: Request[F]): F[Response[F]] =
@@ -402,7 +393,7 @@ class HttpRouteHandler[F[_]: {Temporal, Tracer}](
 
   // Executes the request in a POST or QUERY body. A QUERY request gives a rejection for a
   // mutation, and a POST request gives none.
-  private def postBody(body: Json, mutationRejection: Option[F[Response[F]]]): F[Response[F]] = {
+  private def postBody(body: Json, mutationRejection: Option[Rejection]): F[Response[F]] = {
 
     // A body that is not a JSON object, or that has no `query` entry of type string, is not a
     // well-formed GraphQL-over-HTTP request. The specification asks for status 422.
@@ -417,13 +408,7 @@ class HttpRouteHandler[F[_]: {Temporal, Tracer}](
 
     request.fold(
       messages => errorResponse(UnprocessableContent, messages),
-      (query, op, vars, ext) =>
-        joinRemote(ext)(service.parse(context, query, op, vars, level)).flatMap: parsed =>
-          rejectSubscription(parsed) {
-            rejectMutation(parsed, mutationRejection) {
-              execute(parsed, query)(p => joinRemote(ext)(service.query(context, p, query, op)))
-            }
-          }
+      (query, op, vars, ext) => run(query, op, vars, ext, mutationRejection)
     )
   }
 

@@ -15,7 +15,7 @@ import scodec.bits.ByteVector
 final class InvalidMessageSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(TestMapping)
+    TestService(TestMapping)
 
   // The close code of the last frame, if the server closed the socket.
   private def closeCodeOf(frames: List[WSFrame]): Option[Int] =
