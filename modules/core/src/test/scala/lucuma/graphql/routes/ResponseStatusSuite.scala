@@ -58,7 +58,7 @@ object ResponseStatusMapping extends CirceMapping[IO]:
 class ResponseStatusSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(ResponseStatusMapping)
+    TestService(ResponseStatusMapping)
 
   // A request without an `Accept` header counts as a legacy client, which never gets status 294.
   // These tests are about the status of a modern client, so they ask for the GraphQL media type.
@@ -177,7 +177,7 @@ class ResponseStatusSuite extends BaseSuite:
   // execution failure the value `null`. The specification forbids a 2xx status for a response
   // without a `data` entry.
   test("a result without a value returns 422"):
-    new HttpRouteHandler(GraphQLService.unvalidated(ResponseStatusMapping), RequestContext.empty, IntrospectionLevel.Full, ResponseMediaType.GraphQL)
+    new HttpRouteHandler(TestService(ResponseStatusMapping), RequestContext.empty, IntrospectionLevel.Full, ResponseMediaType.GraphQL)
       .toResponse(Result.failure[Json]("boom"))
       .map(resp => assertEquals(resp.status, Status.UnprocessableContent))
 

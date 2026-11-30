@@ -19,7 +19,7 @@ import org.http4s.headers.`Content-Type`
 class ResponseMediaTypeSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(PingMapping)
+    TestService(PingMapping)
 
   private val GraphQLJson = "application/graphql-response+json"
   private val LegacyJson  = "application/json"

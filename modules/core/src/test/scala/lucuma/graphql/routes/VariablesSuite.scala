@@ -15,7 +15,7 @@ import BaseSuite.ClientOption.*
 
 class VariablesSuite extends BaseSuite:
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(TestMapping)
+    TestService(TestMapping)
 
   def testQuery(option: ClientOption): IO[Unit] =
     expect(

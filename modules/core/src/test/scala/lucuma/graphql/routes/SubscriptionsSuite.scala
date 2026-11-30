@@ -170,6 +170,50 @@ class SubscriptionsSuite extends CatsEffectSuite:
         assert(!obt.contains("error:1"), "the duplicate stream started")
         assertEquals(obt.count(_ === "complete:1"), 1)
 
+  // `onEnd` must run if the fiber is cancelled before fs2 pulls the event stream, because its
+  // finalizers do not exist yet.
+  test("onEnd runs when remove cancels the operation at once"):
+    run: (subs, _) =>
+      for
+        ends <- Ref[IO].of(0)
+        _    <- subs.add("1", Stream.never[IO], ends.update(_ + 1))
+        _    <- subs.remove("1")
+        _    <- settle
+        n    <- ends.get
+      yield assert(n >= 1, s"onEnd ran $n times")
+
+  test("onEnd runs when removeAll cancels the operation at once"):
+    run: (subs, _) =>
+      for
+        ends <- Ref[IO].of(0)
+        _    <- subs.add("1", Stream.never[IO], ends.update(_ + 1))
+        _    <- subs.removeAll
+        _    <- settle
+        n    <- ends.get
+      yield assert(n >= 1, s"onEnd ran $n times")
+
+  test("onEnd runs after the stream when the stream ends"):
+    run: (subs, log) =>
+      for
+        ends <- Ref[IO].of(List.empty[String])
+        _    <- subs.add("1", Stream(ok).covary[IO], log.flatMap(l => ends.update(_ :+ l.mkString(","))))
+        _    <- settle
+        obt  <- ends.get
+      yield assertEquals(obt, List("next:1,complete:1"))
+
+  test("onEnd does not run for a duplicate id"):
+    run: (subs, _) =>
+      for
+        ends <- Ref[IO].of(0)
+        _    <- subs.add("1", Stream.never[IO])
+        res  <- subs.add("1", Stream(ok).covary[IO], ends.update(_ + 1))
+        _    <- settle
+        n    <- ends.get
+        _    <- subs.removeAll
+      yield
+        assert(!res)
+        assertEquals(n, 0)
+
   test("an id is free again after its stream ends"):
     run: (subs, log) =>
       for

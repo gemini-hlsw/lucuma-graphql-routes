@@ -17,7 +17,7 @@ import org.http4s.headers.`Content-Type`
 class RequestErrorSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(PingMapping)
+    TestService(PingMapping)
 
   // POST the given text with a `Content-Type` header of `application/json`.
   private def postText(text: String): IO[(Status, Headers, Json)] =

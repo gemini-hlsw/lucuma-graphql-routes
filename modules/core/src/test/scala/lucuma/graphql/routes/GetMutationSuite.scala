@@ -56,7 +56,7 @@ object GetMutationMapping extends CirceMapping[IO]:
 class GetMutationSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
-    GraphQLService.unvalidated(GetMutationMapping)
+    TestService(GetMutationMapping)
 
   private val mutationDoc = "mutation { increment }"
   // A document that contains both a query and a mutation operation, so we can

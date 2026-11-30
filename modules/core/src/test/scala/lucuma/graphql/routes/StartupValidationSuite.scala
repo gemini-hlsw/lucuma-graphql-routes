@@ -8,6 +8,7 @@ import grackle.ValidationException
 import grackle.circe.CirceMapping
 import grackle.syntax.*
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.Meter
 import org.typelevel.otel4s.trace.Tracer
 
 // A mapping with a field that no ObjectMapping covers. Grackle reports it as a validation failure.
@@ -19,6 +20,7 @@ object BrokenMapping extends CirceMapping[IO]:
 class StartupValidationSuite extends CatsEffectSuite:
 
   given Tracer[IO] = Tracer.noop[IO]
+  given Meter[IO]  = Meter.noop[IO]
 
   test("GraphQLService.apply raises for a mapping that does not validate."):
     GraphQLService[IO](BrokenMapping).intercept[ValidationException]
@@ -27,6 +29,6 @@ class StartupValidationSuite extends CatsEffectSuite:
     GraphQLService[IO](TestMapping).map(s => assertEquals(s.mapping, TestMapping))
 
   test("GraphQLService.unvalidated accepts a mapping that does not validate."):
-    IO(GraphQLService.unvalidated[IO](BrokenMapping)).map(s =>
+    GraphQLService.unvalidated[IO](BrokenMapping).map(s =>
       assertEquals(s.mapping, BrokenMapping)
     )

@@ -3,29 +3,26 @@
 
 package lucuma.graphql.routes
 
-import cats.MonadThrow
-import cats.effect.Clock
+import cats.effect.Temporal
 import cats.syntax.all.*
-import fs2.Compiler
 import org.http4s.Header
 import org.http4s.Headers
 import org.http4s.headers.Authorization
 import org.typelevel.log4cats.Logger
-import org.typelevel.otel4s.trace.Tracer
 
 /**
  * Turns the result of authentication into the service and the context that run the operation. The
  * HTTP routes and the web socket share one instance, so the introspection service is built once.
  */
-private[routes] class AuthResolver[F[_]: {MonadThrow, Logger, Clock, Tracer}](
+private[routes] class AuthResolver[F[_]: {Temporal, Logger}](
   service:       GraphQLService[F],
   authenticator: Authenticator[F],
   val config:    RoutesConfig
-)(using Compiler[F, F]):
+):
 
-  /** The service that answers an anonymous client under `AnonymousPolicy.IntrospectionOnly`. */
+  /** Service for `AnonymousPolicy.IntrospectionOnly` clients. Shares the metrics of `service`. */
   private lazy val introspectionService: GraphQLService[F] =
-    GraphQLService.unvalidated[F](IntrospectionMapping[F](service.mapping.schema))
+    service.withMapping(IntrospectionMapping[F](service.mapping.schema))
 
   /** Default message for a refusal that carries no message of its own. */
   private val AccessDenied = "Access denied."
@@ -48,7 +45,7 @@ private[routes] class AuthResolver[F[_]: {MonadThrow, Logger, Clock, Tracer}](
       .authenticate(auth)
       .flatTap:
         case Auth.Denied(message) => logDenial(auth.fold("no credentials")(a => s"scheme ${a.credentials.authScheme}"), message)
-        case _                    => MonadThrow[F].unit
+        case _                    => ().pure[F]
       .map:
 
         case Auth.Authenticated(ctx) =>

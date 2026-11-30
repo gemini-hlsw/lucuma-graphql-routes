@@ -43,7 +43,7 @@ abstract class ConnectionSuite extends CatsEffectSuite:
 
   /** The service that the connection authorizes against. */
   protected val testService: GraphQLService[IO] =
-    GraphQLService.unvalidated(TestMapping)
+    TestService(TestMapping)
 
   // Runs the script against a connection that received no `connection_init` message, then returns
   // every reply that the connection made, after the given settle time. Use this to test the
