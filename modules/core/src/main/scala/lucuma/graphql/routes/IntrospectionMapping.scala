@@ -5,10 +5,13 @@ package lucuma.graphql.routes
 
 import cats.MonadThrow
 import grackle.Mapping
+import grackle.Problem
 import grackle.QueryCompiler.Elab
 import grackle.QueryCompiler.SelectElaborator
 import grackle.Schema
 import grackle.TypeRef
+import io.circe.Json
+import io.circe.JsonObject
 
 /**
  * Read-only mapping for schema introspection. Routes uses it for anonymous clients under
@@ -32,4 +35,8 @@ private[routes] object IntrospectionMapping:
       override val selectElaborator: SelectElaborator =
         SelectElaborator:
           case (tpe, field, _) if rootTypes.contains(tpe) =>
-            Elab.failure(s"Field '$field' requires authentication.")
+            Elab.failure(
+              Problem(s"Field '$field' requires authentication.",
+                      extensions = Some(JsonObject("code" -> Json.fromString("UNAUTHENTICATED")))
+              )
+            )

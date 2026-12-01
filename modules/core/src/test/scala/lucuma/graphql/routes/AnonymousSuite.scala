@@ -6,6 +6,8 @@ package lucuma.graphql.routes
 import cats.effect.IO
 import grackle.Env
 import grackle.Result
+import io.circe.Json
+import io.circe.JsonObject
 import io.circe.literal.*
 import org.http4s.AuthScheme
 import org.http4s.Credentials
@@ -93,13 +95,17 @@ class AnonymousSuite extends BaseSuite:
     TestService(IntrospectionMapping[IO](TestMapping.schema))
 
   // Compiles the document with the introspection mapping and asserts the message of the refusal.
-  private def assertRejects(query: String, message: String): IO[Unit] =
+  private def assertRejects(query: String, message: String, extensions: Option[JsonObject] = None): IO[Unit] =
     introspectionOnly.parse(RequestContext.empty, query, None, None).map:
-      case Result.Failure(ps) => assertEquals(ps.head.message, message)
+      case Result.Failure(ps) => 
+        assertEquals(ps.head.message, message)
+        if extensions.isDefined then
+          assertEquals(ps.head.extensions, extensions)
       case other              => fail(s"Expected a failure, got $other")
 
   test("The introspection mapping rejects a mutation field."):
-    assertRejects("mutation { slowUpdate }", "Field 'slowUpdate' requires authentication.")
+    assertRejects("mutation { slowUpdate }", "Field 'slowUpdate' requires authentication.", 
+      extensions = Some(JsonObject("code" -> Json.fromString("UNAUTHENTICATED"))))
 
   test("The introspection mapping rejects a subscription field."):
     assertRejects("subscription { echo(s: \"hi\") }", "Field 'echo' requires authentication.")
