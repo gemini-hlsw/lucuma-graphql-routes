@@ -8,7 +8,10 @@ import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import clue.model.StreamingMessage.FromClient
 import clue.model.json.given
+import fs2.Stream
 import grackle.Mapping
+import grackle.Result
+import io.circe.Json
 import io.circe.parser.decode
 import io.opentelemetry.api.common.AttributeKey as JAttributeKey
 import io.opentelemetry.api.trace.SpanKind
@@ -16,6 +19,7 @@ import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.sdk.trace.data.SpanData
 import munit.CatsEffectSuite
 import org.typelevel.log4cats.Logger
+import org.typelevel.otel4s.semconv.experimental.attributes.GraphqlExperimentalAttributes.GraphqlOperationTypeValue
 import org.typelevel.otel4s.trace.Tracer
 
 import scala.concurrent.duration.*
@@ -33,6 +37,9 @@ class ConnectionTracingSuite extends CatsEffectSuite:
   // Runs `script` on an initialized connection under a `socket` span, which stands in for the
   // span current when the server reads a frame. Runs on the virtual clock. Returns all finished
   // spans.
+  private def complete(id: String): FromClient =
+    decode[FromClient](s"""{"id":"$id","type":"complete"}""").fold(throw _, identity)
+
   private def spansFrom(mapping: Mapping[IO])(script: Connection[IO] => IO[Unit]): IO[List[SpanData]] =
     TestControl.executeEmbed:
       TestService.tracesTestkit.use: tk =>
@@ -59,6 +66,7 @@ class ConnectionTracingSuite extends CatsEffectSuite:
 
   private val OperationId = JAttributeKey.stringKey("connection.fromclient.id")
   private val ErrorType   = JAttributeKey.stringKey("error.type")
+  private val Canceled    = JAttributeKey.booleanKey("graphql.routes.canceled")
 
   test("The span of a web-socket operation carries the operation id of the client."):
     spansOf(subscribe("op-1", "query { echo(s: \\\"a\\\") }")).map: spans =>
@@ -117,3 +125,48 @@ class ConnectionTracingSuite extends CatsEffectSuite:
         duplicate.getEvents.asScala.toList.filter(_.getName == "graphql.error").length,
         1
       )
+
+  test("A query cancelled by a client complete does not end its execution span with an error."):
+    spansFrom(TestMapping): conn =>
+      conn.receive(subscribe("op-6", "query { slow }")) >>
+        IO.sleep(100.millis) >>
+        conn.receive(complete("op-6"))
+    .map: spans =>
+      val exec = spans
+        .find(_.getName == "GraphQL Operation Execution")
+        .getOrElse(fail(s"no execution span in ${spans.map(_.getName)}"))
+      assertEquals(exec.getStatus.getStatusCode, StatusCode.UNSET)
+      assertEquals(Option(exec.getAttributes.get(Canceled)).map(_.booleanValue), Some(true))
+      val root = spans.find(_.getName == "query").getOrElse(fail("no query span"))
+      assertEquals(root.getStatus.getStatusCode, StatusCode.UNSET)
+
+  test("A subscription event cancelled during delivery does not end its span with an error."):
+    TestControl.executeEmbed:
+      TestService.tracesTestkit.use: tk =>
+        for
+          given Tracer[IO] <- tk.tracerProvider.get("test")
+          trace            <- OperationTrace.start[IO](
+                                GraphQLMetrics.noop,
+                                RequestContext.empty,
+                                "subscription { ticks }",
+                                None,
+                                "sub-7".some,
+                                _ => true,
+                                org.typelevel.otel4s.trace.SpanKind.Server
+                              )
+          fiber            <- trace
+                                .subscription(GraphqlOperationTypeValue.Subscription)(
+                                  Stream.emit(Result(Json.fromString("tick")))
+                                )
+                                .evalMap(_ => IO.never[Unit])
+                                .compile
+                                .drain
+                                .start
+          _                <- IO.sleep(100.millis) >> fiber.cancel >> trace.end
+          spans            <- tk.finishedSpans
+        yield
+          val event = spans
+            .find(_.getName == "GraphQL Subscription Event")
+            .getOrElse(fail(s"no event span in ${spans.map(_.getName)}"))
+          assertEquals(event.getStatus.getStatusCode, StatusCode.UNSET)
+          assertEquals(Option(event.getAttributes.get(Canceled)).map(_.booleanValue), Some(true))
