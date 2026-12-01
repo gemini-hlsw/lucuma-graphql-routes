@@ -26,6 +26,7 @@ import org.typelevel.otel4s.semconv.attributes.ExceptionAttributes.ExceptionMess
 import org.typelevel.otel4s.semconv.attributes.ExceptionAttributes.ExceptionType
 import org.typelevel.otel4s.semconv.experimental.attributes.GraphqlExperimentalAttributes.*
 import org.typelevel.otel4s.trace.Span
+import org.typelevel.otel4s.trace.SpanFinalizer
 import org.typelevel.otel4s.trace.SpanKind
 import org.typelevel.otel4s.trace.StatusCode
 import org.typelevel.otel4s.trace.Tracer
@@ -126,6 +127,7 @@ private[routes] final class OperationTrace[F[_]: {Temporal as F, Tracer as T}] p
     inRoot(
       T.spanBuilder(ExecutionSpanName)
         .addAttributes(operationAttributes(opType) + ProcessingType(ProcessingTypeValue.Execute))
+        .withFinalizationStrategy(CanceledIsNotError)
         .build
         .use: exec =>
           Temporal[F]
@@ -157,6 +159,7 @@ private[routes] final class OperationTrace[F[_]: {Temporal as F, Tracer as T}] p
           operationAttributes(opType) + ProcessingType(ProcessingTypeValue.SubscriptionEvent) ++
             SubscriptionId.maybe(clientOperationId)
         )
+        .withFinalizationStrategy(CanceledIsNotError)
         .build
         .resource
         .map(_.span)
@@ -366,6 +369,7 @@ private[routes] object OperationTrace {
   )(compile: F[Result[Operation]]): F[(Result[Operation], Option[String])] =
     T.spanBuilder(ValidationSpanName)
       .addAttributes(ProcessingType(ProcessingTypeValue.Validate), hash)
+      .withFinalizationStrategy(CanceledIsNotError)
       .build
       .use: span =>
         compile.flatMap: r =>
@@ -380,6 +384,16 @@ private[routes] object OperationTrace {
     err match
       case GrackleException(p :: _) => errorCode(p).getOrElse(ExecutionFailed)
       case _                        => err.getClass.getName
+
+  /**
+   * Like the otel4s default, but a cancelled span only gets `graphql.routes.canceled`. A client
+   * `complete` or a closed connection cancels an operation on purpose, which is not an error.
+   */
+  val CanceledIsNotError: SpanFinalizer.Strategy = {
+    case ExitCase.Errored(e) =>
+      SpanFinalizer.recordException(e) |+| SpanFinalizer.setStatus(StatusCode.Error)
+    case ExitCase.Canceled   => SpanFinalizer.addAttribute(Canceled(true))
+  }
 
   /** Sets `error.type` and the `Error` status on a span. */
   private def markError[F[_]: FlatMap](span: Span[F], errorType: String): F[Unit] =
@@ -419,6 +433,9 @@ private[routes] object OperationTrace {
   val ErrorCode: AttributeKey[String]           = AttributeKey("graphql.error.code")
   val ErrorCount: AttributeKey[Long]            = AttributeKey("graphql.error.count")
   val SubscriptionId: AttributeKey[String]      = AttributeKey("graphql.subscription.id")
+
+  /** Set on a span that ended because its operation was cancelled. */
+  val Canceled: AttributeKey[Boolean] = AttributeKey("graphql.routes.canceled")
 
   /** Id the client gave the operation */
   val OperationIdKey: AttributeKey[String] = AttributeKey("connection.fromclient.id")
