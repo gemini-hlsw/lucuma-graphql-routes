@@ -83,7 +83,7 @@ query | mutation | subscription      graphql.processing.type = request
 └── GraphQL Subscription Event       graphql.processing.type = subscription_event (one per result)
 ```
 
-- The root span starts as `GraphQL Operation`, and takes the operation type as name once the document compiles. Over a web socket, it lasts as long as the subscription.
+- The root span starts as `GraphQL Operation`, and takes the operation type as name once the document parses. A document that parses but fails validation still gives the type of the operation that it selects. Over a web socket, the root span lasts as long as the subscription.
 - Over HTTP, the root span has kind `Internal`, because the HTTP server span is the server span. Over a web socket, no HTTP server span encloses the operation, so the root span has kind `Server`. The proposal gives `Internal` for all transports. The merged GraphQL conventions give `Server`.
 - The root span has `graphql.operation.type`, `graphql.operation.name` (if not empty), `graphql.document.hash` (`sha256:<hex>`), and the `RequestContext` attributes. Over a web socket, it also has `connection.fromclient.id`.
 - The full document goes in `graphql.document.full` only on an internal error, or when the operation runs for `slowQueryAfter` or longer.
@@ -97,7 +97,7 @@ query | mutation | subscription      graphql.processing.type = request
 
 ## Metrics
 
-The service records three metrics from the same proposal, with the attributes `graphql.operation.type` (once the document compiles) and `error.type` (on error). The proposal makes `graphql.operation.name` opt-in, because clients can send any name. This library does not record it.
+The service records three metrics from the same proposal, with the attributes `graphql.operation.type` (once the document parses) and `error.type` (on error). The proposal makes `graphql.operation.name` opt-in, because clients can send any name. This library does not record it.
 
 | Metric                                | Instrument               | Value                                                                                         |
 | ------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------- |

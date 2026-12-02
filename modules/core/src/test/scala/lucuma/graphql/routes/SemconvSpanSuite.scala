@@ -7,6 +7,7 @@ import cats.data.NonEmptyChain
 import cats.effect.IO
 import cats.syntax.all.*
 import fs2.Stream
+import grackle.Mapping
 import grackle.Problem
 import grackle.Problem.PathSegment
 import grackle.QueryCompiler.Elab
@@ -119,12 +120,16 @@ class SemconvSpanSuite extends CatsEffectSuite:
   private val SubId      = str("graphql.subscription.id")
 
   // Compiles and runs a document. Returns all finished spans.
-  private def spansOf(document: String, operationName: Option[String] = None): IO[List[SpanData]] =
+  private def spansOf(
+    document:      String,
+    operationName: Option[String] = None,
+    mapping:       Mapping[IO] = SemconvMapping
+  ): IO[List[SpanData]] =
     TestService.tracesTestkit.use: tk =>
       for
         given Tracer[IO] <- tk.tracerProvider.get("test")
         // A compile that raises fails the request, but the spans still finish.
-        _                <- TestService.run(TestService(SemconvMapping), document, operationName).attempt
+        _                <- TestService.run(TestService(mapping), document, operationName).attempt
         spans            <- tk.finishedSpans
       yield spans
 
@@ -176,15 +181,67 @@ class SemconvSpanSuite extends CatsEffectSuite:
                    StatusCode.ERROR
       )
 
-  test("A validation error gives GRAPHQL_VALIDATION_FAILED."):
+  test("A validation error gives GRAPHQL_VALIDATION_FAILED, and the operation type of the document."):
     spansOf("query {\n  nope\n}").map: spans =>
       val r  = root(spans)
       assertEquals(r.getAttributes.get(ErrorType), "GRAPHQL_VALIDATION_FAILED")
+      assertEquals(r.getName, "query")
+      assertEquals(r.getAttributes.get(OpType), "query")
       val ev = errorEvents(r).head.getAttributes
       assert(ev.get(ErrMessage).contains("nope"), ev.get(ErrMessage))
-      assertEquals(Option(ev.get(OpType)), None)
+      assertEquals(ev.get(OpType), "query")
       // An error with no path has no path attribute, not an empty one.
       assertEquals(Option(ev.get(FieldPath)), None)
+
+  test("A syntax error gives no operation type."):
+    spansOf("query { ok").map: spans =>
+      assertEquals(Option(root(spans).getAttributes.get(OpType)), None)
+
+  test("A failed compile takes the type of the operation that the operation name selects."):
+    spansOf("query A { ok } mutation B { nope }", "B".some).map: spans =>
+      val r = root(spans)
+      assertEquals(r.getStatus.getStatusCode, StatusCode.ERROR)
+      assertEquals(r.getName, "mutation")
+      assertEquals(r.getAttributes.get(OpType), "mutation")
+
+  test("A failed compile that selects no operation gives no operation type."):
+    spansOf("query A { ok } query B { ok }").map: spans =>
+      val r = root(spans)
+      assertEquals(r.getStatus.getStatusCode, StatusCode.ERROR)
+      assertEquals(r.getName, "GraphQL Operation")
+      assertEquals(Option(r.getAttributes.get(OpType)), None)
+
+  test("A field that needs authentication gives error.type UNAUTHENTICATED."):
+    spansOf("query { ok }", mapping = IntrospectionMapping[IO](SemconvMapping.schema)).map: spans =>
+      val r  = root(spans)
+      assertEquals(r.getAttributes.get(ErrorType), "UNAUTHENTICATED")
+      assertEquals(r.getAttributes.get(OpType), "query")
+      val ev = errorEvents(r).head.getAttributes
+      assertEquals(ev.get(ErrCode), "UNAUTHENTICATED")
+      assertEquals(ev.get(ErrMessage), "Field 'ok' requires authentication.")
+
+  test("A failed compile parses the document once more at most, however often the trace asks."):
+    given Tracer[IO] = Tracer.noop[IO]
+    val count  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val parses = (doc: String) =>
+      count.incrementAndGet()
+      SemconvMapping.graphQLParser.parseText(doc).toOption
+    for
+      trace  <- OperationTrace.start(
+                  GraphQLMetrics.noop[IO],
+                  RequestContext.empty,
+                  "query { nope }",
+                  None,
+                  None,
+                  parses,
+                  org.typelevel.otel4s.trace.SpanKind.Internal
+                )
+      _      <- trace.validation(_ => fail("no operation"), _ => trace.documentParses.value.toString)(
+                  IO.pure(Result.failure("nope"))
+                )
+      _       = (trace.documentParses.value, trace.documentParses.value)
+      _      <- trace.end
+    yield assertEquals(count.get, 1)
 
   test("A field error with a code sets error.type to the code, with the path on the event."):
     spansOf("query { coded }").map: spans =>

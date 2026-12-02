@@ -128,13 +128,22 @@ class GraphQLMetricsSuite extends CatsEffectSuite:
         assertEquals(metric(ms, Duration).getUnit, "s")
         assertEquals(histogram(ms, Duration).map(_._2), List(0.05))
 
-  test("A compile failure records error.type and the errors, with no operation type."):
+  test("A validation failure records error.type, the errors, and the operation type of the document."):
     metricsOf(SemconvMapping)(http("query { nope }")).map: ms =>
       val List((attrs, _, _)) = histogram(ms, Duration): @unchecked
-      assertEquals(Option(attrs.get(OpType)), None)
+      assertEquals(attrs.get(OpType), "query")
       assertEquals(attrs.get(ErrorType), "GRAPHQL_VALIDATION_FAILED")
+      assertEquals(histogram(ms, ErrorCount).map(p => (p._1.get(OpType), p._2, p._3)), List(("query", 1.0, 1L)))
+      // The document parses, so the request counts as active until it ends.
+      assertEquals(sums(ms, Active).map(p => (p._1.get(OpType), p._2)), List(("query", 0L)))
+
+  test("A syntax error records error.type and the errors, with no operation type."):
+    metricsOf(SemconvMapping)(http("query { nope")).map: ms =>
+      val List((attrs, _, _)) = histogram(ms, Duration): @unchecked
+      assertEquals(Option(attrs.get(OpType)), None)
+      assertEquals(attrs.get(ErrorType), "GRAPHQL_PARSE_FAILED")
       assertEquals(histogram(ms, ErrorCount).map(p => (p._2, p._3)), List((1.0, 1L)))
-      // A request that does not compile never counts as active.
+      // A request that does not parse never counts as active.
       assertEquals(ms.find(_.getName == Active).toList.flatMap(_.getLongSumData.getPoints.asScala),
                    Nil
       )
