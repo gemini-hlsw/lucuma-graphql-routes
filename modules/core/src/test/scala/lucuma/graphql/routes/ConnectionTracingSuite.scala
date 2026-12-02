@@ -104,8 +104,9 @@ class ConnectionTracingSuite extends CatsEffectSuite:
 
   test("A compile error over a web socket ends the root span with an error."):
     spansOf(subscribe("op-2", "query { nope }")).map: spans =>
+      // The document parses, so the root span takes the operation type as its name.
       val root = spans
-        .find(_.getName == "GraphQL Operation")
+        .find(_.getName == "query")
         .getOrElse(fail(s"no root span in ${spans.map(_.getName)}"))
       assertEquals(root.getStatus.getStatusCode, StatusCode.ERROR)
       assertEquals(root.getAttributes.get(OperationId), "op-2")
@@ -151,7 +152,7 @@ class ConnectionTracingSuite extends CatsEffectSuite:
                                 "subscription { ticks }",
                                 None,
                                 "sub-7".some,
-                                _ => true,
+                                _ => None,
                                 org.typelevel.otel4s.trace.SpanKind.Server
                               )
           fiber            <- trace

@@ -9,6 +9,7 @@ import cats.effect.Resource
 import cats.effect.Temporal
 import cats.syntax.all.*
 import fs2.Stream
+import grackle.Ast
 import grackle.Mapping
 import grackle.Operation
 import grackle.Problem
@@ -97,7 +98,10 @@ final class GraphQLService[F[_]: {Temporal as F, Tracer}] private[routes] (
    * gives status 400, from a validation error, which gives status 422.
    */
   def parses(document: String): Boolean =
-    mapping.graphQLParser.parseText(document).hasValue
+    parseDocument(document).isDefined
+
+  private def parseDocument(document: String): Option[Ast.Document] =
+    mapping.graphQLParser.parseText(document).toOption
 
   /**
    * The `error.type` of a compile failure: the `code` of the first error, else a parse or
@@ -120,7 +124,7 @@ final class GraphQLService[F[_]: {Temporal as F, Tracer}] private[routes] (
     clientOperationId: Option[String] = None,
     kind:              SpanKind = SpanKind.Internal
   ): F[OperationTrace[F]] =
-    OperationTrace.start(metrics, ctx, document, operationName, clientOperationId, parses, kind)
+    OperationTrace.start(metrics, ctx, document, operationName, clientOperationId, parseDocument, kind)
 
   /** Runs `use` in a new request, and ends the request after `use`. */
   private[routes] def request[A](

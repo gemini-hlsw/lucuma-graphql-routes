@@ -11,6 +11,7 @@ import cats.effect.Temporal
 import cats.syntax.all.*
 import cats.~>
 import fs2.Stream
+import grackle.Ast
 import grackle.Operation
 import grackle.Problem
 import grackle.Problem.PathSegment
@@ -43,7 +44,8 @@ import scala.concurrent.duration.FiniteDuration
  * the event span.
  *
  * The root span starts as `GraphQL Operation`, and takes the operation type as name once the
- * document compiles. The caller must call `end`.
+ * document compiles. A document that parses but does not compile still gives the root span the
+ * type of the operation it selects. The caller must call `end`.
  *
  * @see
  *   https://github.com/open-telemetry/semantic-conventions/pull/3515
@@ -53,8 +55,8 @@ private[routes] final class OperationTrace[F[_]: {Temporal as F, Tracer as T}] p
   val ctx:            RequestContext,
   val document:       String,
   val operationName:  Option[String],
-  /** True if the document parses. Lazy, to tell syntax errors from validation errors. */
-  val documentParses: Eval[Boolean],
+  /** The parsed document, if it parses. Lazy, because only the failure paths need it. */
+  parsedDocument:     Eval[Option[Ast.Document]],
   clientOperationId:  Option[String],
   hashAttribute:      Attribute[String],
   nameAttribute:      Option[Attribute[String]],
@@ -63,6 +65,13 @@ private[routes] final class OperationTrace[F[_]: {Temporal as F, Tracer as T}] p
   state:              Ref[F, OperationTrace.State]
 ) {
   import OperationTrace.{*, given}
+
+  /** True if the document parses, to tell syntax errors from validation errors. */
+  val documentParses: Eval[Boolean] = parsedDocument.map(_.isDefined)
+
+  // The operation type of a document that parses but does not compile
+  private def documentOperationType: Option[GraphqlOperationTypeValue] =
+    parsedDocument.value.flatMap(operationTypeOf(_, operationName))
 
   /** Runs `fa` under the root span. Needed because the root span is unmanaged. */
   private val inRoot: F ~> F =
@@ -105,9 +114,12 @@ private[routes] final class OperationTrace[F[_]: {Temporal as F, Tracer as T}] p
             val t = opType(op)
             identify(t) >> recordOnRoot(problemErrors(ps.toList, t.some, ValidationFailed))
           case Result.Failure(ps)        =>
-            recordOnRoot(problemErrors(ps.toList, none, errorType.getOrElse(ValidationFailed)))
+            val t = documentOperationType
+            t.traverse_(identify) >>
+              recordOnRoot(problemErrors(ps.toList, t, errorType.getOrElse(ValidationFailed)))
           case Result.InternalError(err) =>
-            recordFullDocument >> recordOnRoot(throwableErrors(err, none))
+            val t = documentOperationType
+            t.traverse_(identify) >> recordFullDocument >> recordOnRoot(throwableErrors(err, t))
         ).as(r)
 
   /**
@@ -324,8 +336,8 @@ private[routes] object OperationTrace {
   final case class Errors(events: List[Attributes], count: Long, errorType: String)
 
   /**
-   * Starts the root span. `clientOperationId` also goes on each subscription event span. `parses`
-   * runs at most once. `kind` is `Server` if no server span of the transport encloses the root
+   * Starts the root span. `clientOperationId` also goes on each subscription event span. `parse`
+   * runs at most once, and only on a failure path. `kind` is `Server` if no server span of the transport encloses the root
    * span, as over a web socket.
    */
   def start[F[_]: {Temporal as F, Tracer as T}](
@@ -334,7 +346,7 @@ private[routes] object OperationTrace {
     document:          String,
     operationName:     Option[String],
     clientOperationId: Option[String],
-    parses:            String => Boolean,
+    parse:             String => Option[Ast.Document],
     kind:              SpanKind
   ): F[OperationTrace[F]] =
     val hash = hashAttribute(document)
@@ -350,7 +362,7 @@ private[routes] object OperationTrace {
       ctx,
       document,
       operationName,
-      Eval.later(parses(document)),
+      Eval.later(parse(document)),
       clientOperationId,
       hash,
       name,
@@ -378,6 +390,30 @@ private[routes] object OperationTrace {
             case Result.InternalError(err) => throwableErrorType(err).some
             case _                         => none
           errorType.traverse_(markError(span, _)).as((r, errorType))
+
+  /**
+   * The type of the operation that a compile of `document` selects, by the rules of Grackle: the
+   * operation called `operationName`, else the only operation. None if no operation is selected.
+   */
+  def operationTypeOf(
+    document:      Ast.Document,
+    operationName: Option[String]
+  ): Option[GraphqlOperationTypeValue] =
+    val ops      = document.collect { case op: Ast.OperationDefinition => op }
+    val selected = operationName match
+      case Some(name) =>
+        ops.collectFirst { case op: Ast.OperationDefinition.Operation if op.name.exists(_.value == name) => op }
+      case None       =>
+        ops match
+          case List(op) => op.some
+          case _        => none
+    selected.map:
+      case _: Ast.OperationDefinition.QueryShorthand => GraphqlOperationTypeValue.Query
+      case op: Ast.OperationDefinition.Operation     =>
+        op.operationType match
+          case Ast.OperationType.Query        => GraphqlOperationTypeValue.Query
+          case Ast.OperationType.Mutation     => GraphqlOperationTypeValue.Mutation
+          case Ast.OperationType.Subscription => GraphqlOperationTypeValue.Subscription
 
   /** The `error.type` of an exception: the code of its first GraphQL error, else its class. */
   private def throwableErrorType(err: Throwable): String =
