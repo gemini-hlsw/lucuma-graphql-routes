@@ -18,8 +18,8 @@ import org.http4s.circe.*
 import org.http4s.client.websocket.WSFrame
 import org.http4s.headers.Authorization
 
-// What the routes do with a client that sends no credentials, a rejected token, or an accepted
-// token. `RequestContextSuite` covers the context of an accepted client.
+// What the routes do with a client that sends no credentials or a rejected token.
+// `RequestContextSuite` covers an accepted token.
 class AnonymousSuite extends BaseSuite:
   import BaseSuite.ClientOption.*
 
@@ -27,7 +27,7 @@ class AnonymousSuite extends BaseSuite:
 
   // "bob" is a user. Any other token is a refusal. No token means anonymous.
   override def authenticator: Authenticator[IO] =
-    Authenticator[IO]:
+    Authenticator.authorization[IO]:
       case None                                                             => IO.pure(Auth.Anonymous)
       case Some(Authorization(Credentials.Token(AuthScheme.Bearer, "bob"))) =>
         IO.pure(Auth(Env("user" -> "bob")))
@@ -54,9 +54,6 @@ class AnonymousSuite extends BaseSuite:
 
   // --- a rejected token ---------------------------------------------------------
 
-  test("[http] A rejected token gives the message of the refusal."):
-    interceptGraphQL("bad token")(query(Some("steve"), "query { echo(s: \"hi\") }", None, Http))
-
   // The 403 response carries a well-formed GraphQL response with the GraphQL media type, so the
   // client reads the body and reports the errors in it.
   test("[http] A rejected token gives 403 with the GraphQL media type and an errors body."):
@@ -67,7 +64,7 @@ class AnonymousSuite extends BaseSuite:
     .map: (status, headers, body) =>
       assertEquals(status, Status.Forbidden)
       assertErrorBody(headers, body)
-      assertEquals(errorsOf(body).size, 1, body.spaces2)
+      assertEquals(messagesOf(body), List("bad token"), body.spaces2)
 
   test("[ws] A rejected token closes with code 4403 and the message of the refusal."):
     rawWsFrames(1)(
@@ -80,11 +77,6 @@ class AnonymousSuite extends BaseSuite:
           assertEquals(reason, "Forbidden: bad token")
         case other                             =>
           fail(s"Expected one close frame, got $other")
-
-  // --- an accepted token --------------------------------------------------------
-
-  test("[ws, one-off] An accepted token runs a data query."):
-    expect(Some("bob"), "query { echo(s: \"hi\") }", Right(json"""{ "echo": "hi" }"""), None, Ws)
 
   // --- the introspection mapping ------------------------------------------------
 

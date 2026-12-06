@@ -24,27 +24,20 @@ import org.typelevel.otel4s.semconv.experimental.attributes.GraphqlExperimentalA
 import org.typelevel.otel4s.trace.SpanKind
 import org.typelevel.otel4s.trace.Tracer
 
-import scala.concurrent.duration.*
+import scala.concurrent.duration.FiniteDuration
 
 /**
  * Runs GraphQL operations against `mapping` under otel4s spans, and records otel4s metrics. Both
  * follow the GraphQL semantic conventions of semantic-conventions#3515, see `OperationTrace`.
- *
- * @param slowQueryAfter
- *   when a query or mutation takes this long or longer, its root span gets the full document
- *   under `FullDocumentKey`, so slow operations can be reproduced. The time covers execution
- *   only, not compilation. Subscriptions are never timed. `None` turns this off. Internal errors
- *   record the full document either way.
  */
-final class GraphQLService[F[_]: {Temporal as F, Tracer}] private[routes] (
-  val mapping:        Mapping[F],
-  val slowQueryAfter: Option[FiniteDuration],
-  metrics:            GraphQLMetrics[F]
+private[routes] final class GraphQLService[F[_]: {Temporal as F, Tracer}](
+  val mapping: Mapping[F],
+  metrics:     GraphQLMetrics[F]
 ) {
 
   /** Service for `other`, sharing the metric instruments. */
-  private[routes] def withMapping(other: Mapping[F]): GraphQLService[F] =
-    new GraphQLService(other, slowQueryAfter, metrics)
+  def withMapping(other: Mapping[F]): GraphQLService[F] =
+    new GraphQLService(other, metrics)
 
   def isSubscription(op: Operation): Boolean =
     mapping.schema.subscriptionType.exists(_ =:= op.rootTpe)
@@ -117,7 +110,7 @@ final class GraphQLService[F[_]: {Temporal as F, Tracer}] private[routes] (
    * `clientOperationId` is the id from a web-socket client. Over HTTP, the root span is `Internal`,
    * because the span of the HTTP server is the server span.
    */
-  private[routes] def startRequest(
+  def startRequest(
     ctx:               RequestContext,
     document:          String,
     operationName:     Option[String],
@@ -127,31 +120,39 @@ final class GraphQLService[F[_]: {Temporal as F, Tracer}] private[routes] (
     OperationTrace.start(metrics, ctx, document, operationName, clientOperationId, parseDocument, kind)
 
   /** Runs `use` in a new request, and ends the request after `use`. */
-  private[routes] def request[A](
+  def request[A](
     ctx:           RequestContext,
     document:      String,
     operationName: Option[String]
   )(use: OperationTrace[F] => F[A]): F[A] =
     Resource.make(startRequest(ctx, document, operationName))(_.end).use(use)
 
-  private[routes] def parse(trace: OperationTrace[F], vars: Option[JsonObject], level: IntrospectionLevel): F[Result[Operation]] =
+  def parse(trace: OperationTrace[F], vars: Option[JsonObject], level: IntrospectionLevel): F[Result[Operation]] =
     trace.validation(operationType, compileErrorType(trace.documentParses, _))(
       compile(trace.ctx, trace.document, trace.operationName, vars, level)
     )
 
   /** Runs a query or mutation. */
-  private[routes] def query(trace: OperationTrace[F], op: Operation): F[Result[Json]] =
+  def query(
+    trace:          OperationTrace[F],
+    op:             Operation,
+    slowQueryAfter: Option[FiniteDuration]
+  ): F[Result[Json]] =
     trace.execution(operationType(op), slowQueryAfter)(runQuery(trace.ctx, op))
 
-  private[routes] def subscribe(trace: OperationTrace[F], op: Operation): Stream[F, Result[Json]] =
+  def subscribe(trace: OperationTrace[F], op: Operation): Stream[F, Result[Json]] =
     trace.subscription(operationType(op))(runInterpreter(trace.ctx, op))
 
   /**
    * Results of an operation over a web socket. A query or mutation gives one element. The stream
    * does not end the trace. The caller must, also on cancellation before the stream starts.
    */
-  private[routes] def events(trace: OperationTrace[F], op: Operation): Stream[F, Result[Json]] =
-    if isSubscription(op) then subscribe(trace, op) else Stream.eval(query(trace, op))
+  def events(
+    trace:          OperationTrace[F],
+    op:             Operation,
+    slowQueryAfter: Option[FiniteDuration]
+  ): Stream[F, Result[Json]] =
+    if isSubscription(op) then subscribe(trace, op) else Stream.eval(query(trace, op, slowQueryAfter))
 
   private def runQuery(ctx: RequestContext, op: Operation): F[Result[Json]] =
     runInterpreter(ctx, op).compile.toList
@@ -168,44 +169,37 @@ final class GraphQLService[F[_]: {Temporal as F, Tracer}] private[routes] (
 
 }
 
-object GraphQLService {
+private[routes] object GraphQLService {
 
   /**
    * The full document of an operation that ended in an internal error, or of a query that ran
-   * for `slowQueryAfter` or longer, capped at 64K characters.
+   * for `RoutesConfig.slowQueryAfter` or longer, capped at 64K characters.
    */
   val FullDocumentKey: AttributeKey[String] = AttributeKey("graphql.document.full")
-
-  /** The default `slowQueryAfter`: queries at or over two seconds record their full document. */
-  val DefaultSlowQueryAfter: FiniteDuration = 2.seconds
 
   /**
    * Builds a service and validates its mapping. It raises `ValidationException` in F when the
    * mapping has a failure of `severity` or greater. Metric instruments come from `Meter[F]`.
    */
   def apply[F[_]: {Temporal as F, Tracer, Meter}](
-    mapping:        Mapping[F],
-    severity:       Severity = Severity.Warning,
-    slowQueryAfter: Option[FiniteDuration] = DefaultSlowQueryAfter.some
+    mapping:  Mapping[F],
+    severity: Severity = Severity.Warning
   ): F[GraphQLService[F]] =
     mapping.validateInto[F](severity) *>
       F.catchNonFatal(mapping.compiler) *>
-      unvalidated(mapping, slowQueryAfter)
+      unvalidated(mapping)
 
   /**
    * Builds a service and does not validate its mapping. Use it when the caller already validated
    * the mapping on its own terms. Metric instruments come from `Meter[F]`.
    */
-  def unvalidated[F[_]: {Temporal, Tracer, Meter}](
-    mapping:        Mapping[F],
-    slowQueryAfter: Option[FiniteDuration] = DefaultSlowQueryAfter.some
-  ): F[GraphQLService[F]] =
-    GraphQLMetrics[F].map(new GraphQLService[F](mapping, slowQueryAfter, _))
+  def unvalidated[F[_]: {Temporal, Tracer, Meter}](mapping: Mapping[F]): F[GraphQLService[F]] =
+    GraphQLMetrics[F].map(new GraphQLService[F](mapping, _))
 
 }
 
-case class GrackleException(problems: List[Problem]) extends Exception
-object GrackleException {
+private[routes] case class GrackleException(problems: List[Problem]) extends Exception
+private[routes] object GrackleException {
   def apply(problems: NonEmptyChain[Problem]): GrackleException = apply(problems.toList)
   def apply(problem: Problem): GrackleException = apply(List(problem))
 }

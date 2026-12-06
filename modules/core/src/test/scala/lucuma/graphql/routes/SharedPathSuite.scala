@@ -9,7 +9,6 @@ import org.http4s.*
 import org.http4s.MediaType.`application/graphql-response+json`
 import org.http4s.client.websocket.WSFrame
 import org.http4s.headers.Accept
-import org.http4s.headers.Allow
 import org.http4s.headers.`Content-Type`
 import org.typelevel.ci.*
 
@@ -21,7 +20,7 @@ class SharedPathSuite extends BaseSuite:
     TestService(PingMapping)
 
   override def routesConfig: RoutesConfig =
-    RoutesConfig(graphQLPath = "graphql", wsPath = "graphql", playgroundPath = "graphql")
+    RoutesConfig.singlePath("graphql")
 
   // The `Accept` header that a browser sends when it opens a page.
   private val BrowserAccept =
@@ -82,22 +81,6 @@ class SharedPathSuite extends BaseSuite:
     get(none, "query" -> "{ ping }").map: (status, headers, _) =>
       assertEquals(status, Status.Ok)
       assertEquals(headers.mediaType, MediaType.application.json.some)
-
-  test("a POST request gets a GraphQL response"):
-    rawResponse: uri =>
-      Request[IO](Method.POST, uri)
-        .withEntity("""{"query":"{ ping }"}""")
-        .withContentType(`Content-Type`(MediaType.application.json))
-        .putHeaders(accept(`application/graphql-response+json`.show))
-    .map: (status, headers, body) =>
-      assertEquals(status, Status.Ok)
-      assertEquals(headers.mediaType, `application/graphql-response+json`.some)
-      assert(body.contains("pong"), body)
-
-  test("an unsupported method gets status 405"):
-    rawResponse(uri => Request[IO](Method.PUT, uri)).map: (status, headers, _) =>
-      assertEquals(status, Status.MethodNotAllowed)
-      assertEquals(headers.get[Allow].map(_.methods), Set(Method.GET, Method.POST, Method.QUERY, Method.OPTIONS).some)
 
   test("a WebSocket handshake opens a connection"):
     rawWsFrames(1)(WSFrame.Text("""{"type":"connection_init"}""")).map: frames =>

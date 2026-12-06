@@ -3,20 +3,20 @@
 
 package lucuma.graphql.routes
 
-import cats.effect.Clock
 import cats.effect.Ref
+import cats.effect.Resource
 import cats.effect.Temporal
+import cats.effect.Unique
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import org.http4s.headers.Authorization
 
 import scala.concurrent.duration.FiniteDuration
 
 /**
  * @param ttl
- *   the life of every entry, counted from the moment the cache stores it
+ *   how long each result stays cached
  * @param cacheDenials
- *   whether the cache stores an `Auth.Denied` result. It is `false` by default, so a client that
- *   repairs a revoked token is not locked out until the entry expires.
+ *   also cache `Auth.Denied` results. This is off by default, so clients can retry with a fixed token.
  * @param maxEntries
  *   the most entries the cache holds at once.
  */
@@ -26,51 +26,77 @@ final case class AuthCacheConfig(
   maxEntries:   Int = 1024
 )
 
-/** A store of authentication results, keyed on the credentials of the request. */
-trait AuthCache[F[_]]:
-  def get(key: Option[Authorization]): F[Option[Auth]]
-  def put(key: Option[Authorization], value: Auth): F[Unit]
-
 object AuthCache:
 
-  private type Entry = (auth: Auth, expiry: FiniteDuration)
+  private final case class Entry[F[_]](token: Unique.Token, auth: F[Auth], expiry: FiniteDuration)
 
   /**
-   * A cache that holds every entry for `config.ttl`, up to `config.maxEntries` entries. A read
-   * filters out an entry that expired, but does not drop it. A write drops the entries that
-   * expired only when the map is full, so the map does not grow past the limit.
+   * Puts a cache in front of `authenticator`. Clients with the same `key` share one result, so
+   * `key` must cover every credential value that `authenticator` reads. Failures are never cached.
    */
-  def timed[F[_]: Temporal](config: AuthCacheConfig): F[AuthCache[F]] =
+  def cached[F[_]: Temporal, K](
+    authenticator: Authenticator[F],
+    config:        AuthCacheConfig
+  )(key: Credentials[F] => K): Resource[F, Authenticator[F]] =
+    memo[F, K](config).map: cache =>
+      Authenticator(credentials => cache(key(credentials), authenticator.authenticate(credentials)))
+
+  // Runs `lookup` only on a cache miss.
+  private def memo[F[_]: Temporal as F, K](config: AuthCacheConfig): Resource[F, (K, => F[Auth]) => F[Auth]] =
+    require(config.maxEntries > 0, s"maxEntries must be positive, but got ${config.maxEntries}")
+    require(config.ttl > FiniteDuration(0, "millis"), s"ttl must be positive, but got ${config.ttl}")
     Ref
-      .of[F, Map[Option[Authorization], Entry]](Map.empty)
-      .map: ref =>
-        new AuthCache[F]:
+      .of[F, Map[K, Entry[F]]](Map.empty)
+      .toResource
+      .flatMap: cache =>
 
-          def get(key: Option[Authorization]): F[Option[Auth]] =
-            (Clock[F].monotonic, ref.get).mapN: (now, entries) =>
-              entries.get(key).collect { case (auth, expiry) if expiry > now => auth }
+        // Removes the entries that expired, once every `ttl`.
+        val cleanup =
+          (F.sleep(config.ttl) *> F.monotonic.flatMap(now => cache.update(_.filter(_._2.expiry > now)))).foreverM.background
 
-          // Makes room for one more entry. A map below the limit passes through untouched, which
-          // keeps the common write cheap. A full map drops every entry that expired, then the
-          // entries that expire soonest, until it holds fewer than `maxEntries`.
-          def evictToLimit(
-            entries: Map[Option[Authorization], Entry],
-            now:     FiniteDuration
-          ): Map[Option[Authorization], Entry] =
-            if entries.size < config.maxEntries then entries
-            else
-              val live   = entries.filter(_._2.expiry > now)
-              val overBy = live.size - config.maxEntries + 1
-              if overBy <= 0 then live
-              else live -- live.toList.sortBy(_._2.expiry).take(overBy).map(_._1)
+        // Updates the entry for `key`, unless a later call replaced it.
+        def settle(key: K, token: Unique.Token)(f: Entry[F] => Option[Entry[F]]): F[Unit] =
+          cache.update: entries =>
+            entries.get(key) match
+              case Some(entry) if entry.token == token => f(entry).fold(entries - key)(entries.updated(key, _))
+              case _                                   => entries
 
-          def put(key: Option[Authorization], value: Auth): F[Unit] =
-            val store = value match
-              case Auth.Denied(_) => config.cacheDenials
-              case _              => true
-            Clock[F].monotonic.flatMap: now =>
-              ref
-                .update { entries =>
-                  evictToLimit(entries, now) + (key -> (value, now + config.ttl))
-                }
-                .whenA(store)
+        def evict(key: K, token: Unique.Token): F[Unit] =
+          settle(key, token)(_ => none)
+
+        // Keeps only the result in the entry, so the entry no longer holds the lookup.
+        def store(key: K, token: Unique.Token, auth: Auth): F[Unit] =
+          settle(key, token)(_.copy(auth = auth.pure[F]).some)
+
+        // The unexpired entry for `key`, if any.
+        def getEntry(key: K, now: FiniteDuration): F[Option[Entry[F]]] =
+          cache.get.map(_.get(key).filter(_.expiry > now))
+
+        // Removes expired entries, then the entries that expire soonest, to make room for a new one.
+        def evictToLimit(entries: Map[K, Entry[F]], now: FiniteDuration): Map[K, Entry[F]] =
+          if entries.size < config.maxEntries then entries
+          else
+            val live   = entries.filter(_._2.expiry > now)
+            val overBy = live.size - config.maxEntries + 1
+            if overBy <= 0 then live
+            else live -- live.toList.sortBy(_._2.expiry).take(overBy).map(_._1)
+
+        def miss(key: K, lookup: => F[Auth], now: FiniteDuration): F[Auth] =
+          for
+            token    <- F.unique
+            memo     <- lookup
+                          .flatTap:
+                            case Auth.Denied(_) if !config.cacheDenials => evict(key, token)
+                            case auth                                   => store(key, token, auth)
+                          .onError { case _ => evict(key, token) }
+                          .memoize
+            response <- cache.flatModify: entries =>
+                          entries.get(key) match
+                            case Some(entry) if entry.expiry > now => (entries, entry.auth)
+                            case _                                 =>
+                              (evictToLimit(entries, now) + (key -> Entry(token, memo, now + config.ttl)), memo)
+          yield response
+
+        cleanup.as: (key, lookup) =>
+          F.monotonic.flatMap: now =>
+            getEntry(key, now).flatMap(_.fold(miss(key, lookup, now))(_.auth))

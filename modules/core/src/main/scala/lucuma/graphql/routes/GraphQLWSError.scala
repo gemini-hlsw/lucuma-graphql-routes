@@ -3,7 +3,8 @@
 
 package lucuma.graphql.routes
 
-enum GraphQLWSError(val code: Int, val reason: String):
+/** The close codes of the GraphQL over WebSocket protocol. */
+private[routes] enum GraphQLWSError(val code: Int, val reason: String):
   case InvalidMessage(message: String) extends GraphQLWSError(4400, s"Invalid message received: $message")
   case Unauthorized(request: String) extends GraphQLWSError(4401, s"Unauthorized. Request '$request' received on un-initialized connection.")
   case Forbidden(msg: String) extends GraphQLWSError(4403, s"Forbidden: $msg")

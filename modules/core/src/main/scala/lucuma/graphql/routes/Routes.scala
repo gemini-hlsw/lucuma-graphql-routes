@@ -49,14 +49,17 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration.*
 
-object Routes {
+private[routes] object Routes {
 
+  /**
+   * Builds the state that all route sets share, once. Without a `WebSocketBuilder2`, there is no
+   * web socket route.
+   */
   def forService[F[_]: {Async, Logger as L, Tracer as T}](
     service:       GraphQLService[F],
     authenticator: Authenticator[F],
-    wsBuilder:     WebSocketBuilder2[F],
-    config:        RoutesConfig = RoutesConfig.Default
-  ): HttpRoutes[F] = {
+    config:        RoutesConfig
+  ): Option[WebSocketBuilder2[F]] => HttpRoutes[F] = {
 
     val dsl = new Http4sDsl[F]{}
     import dsl._
@@ -117,16 +120,17 @@ object Routes {
     // Select the response media type, then build a handler for the authorized service.
     def withHandler(req: Request[F])(use: HttpRouteHandler[F] => F[Response[F]]): F[Response[F]] =
       warnOnce *> negotiated(req): t =>
-        resolver.resolve(req.headers).flatMap {
-          case Right((s, ctx)) => use(new HttpRouteHandler(s, ctx, config.introspection, t))
+        resolver.resolve(Credentials.Http(req)).flatMap {
+          case Right((s, ctx)) => use(new HttpRouteHandler(s, ctx, config, t))
           case Left(message)   => t.errorResponse[F](Forbidden, message).pure[F]
         }
 
-    def playground(rootPath: Path): F[Response[F]] =
-      Ok(Playground(rootPath.concat(GraphQLPath.path).toString, rootPath.concat(WsPath.path).toString)).map(_.withContentType(`Content-Type`(MediaType.text.html)))
+    def playground(rootPath: Path, withWs: Boolean): F[Response[F]] =
+      Ok(Playground(rootPath.concat(GraphQLPath.path).toString, Option.when(withWs)(rootPath.concat(WsPath.path).toString)))
+        .map(_.withContentType(`Content-Type`(MediaType.text.html)))
 
-    val playgroundShared = PlaygroundPath == GraphQLPath || PlaygroundPath == WsPath
-    val wsShared         = WsPath == GraphQLPath || WsPath == PlaygroundPath
+    def playgroundShared(withWs: Boolean) = PlaygroundPath == GraphQLPath || (withWs && PlaygroundPath == WsPath)
+    val wsShared                          = WsPath == GraphQLPath || WsPath == PlaygroundPath
 
     // The response to a GET request on the GraphQL path depends on the `Accept` header, so a
     // cache must not give it to a client that sends a different `Accept` header.
@@ -149,24 +153,27 @@ object Routes {
       req.headers.get[Upgrade].exists(_.values.exists(_.name == websocketProtocol))
 
     // On a shared path, the span name tells a page load or a handshake from a GraphQL request.
-    val playgroundSpan = if playgroundShared then s"GET $PlaygroundPath (playground)" else s"GET $PlaygroundPath"
-    val wsSpan         = if wsShared then s"GET $WsPath (websocket)" else s"GET $WsPath"
+    def playgroundSpan(shared: Boolean) = if shared then s"GET $PlaygroundPath (playground)" else s"GET $PlaygroundPath"
+    val wsSpan                          = if wsShared then s"GET $WsPath (websocket)" else s"GET $WsPath"
 
-    HttpRoutes.of[F] {
-
-      // WebSocket connection request. On a shared path, only a handshake comes here. This route
-      // comes first, so a handshake always gets the socket.
+    // Web socket route. On a shared path, only a handshake matches, and this route comes first.
+    def webSocketRoute(wsb: WebSocketBuilder2[F]): PartialFunction[Request[F], F[Response[F]]] = {
       case req @ GET -> WsPath() if !wsShared || isWebSocketUpgrade(req) =>
         T.span(wsSpan).surround:
           debug"GET web socket: $req" *>
-          warnOnce *> wsHandler.webSocketConnection(wsBuilder)
+          warnOnce *> wsHandler.webSocketConnection(wsb)
+    }
+
+    // `withWs` tells the playground if it has a web socket endpoint.
+    def httpRoutes(withWs: Boolean): PartialFunction[Request[F], F[Response[F]]] = {
 
       // GraphQL Playground. On a shared path, only a browser comes here. The root path is the
       // path of the request without the segments of the playground path.
-      case req @ GET -> PlaygroundPath() if !playgroundShared || prefersHtml(req) =>
-        T.span(playgroundSpan).surround:
-          playground(Path(req.uri.path.segments.dropRight(PlaygroundPath.segments.length)).toAbsolute)
-            .map(r => if playgroundShared then r.putHeaders(varyAccept) else r)
+      case req @ GET -> PlaygroundPath() if !playgroundShared(withWs) || prefersHtml(req) =>
+        val shared = playgroundShared(withWs)
+        T.span(playgroundSpan(shared)).surround:
+          playground(Path(req.uri.path.segments.dropRight(PlaygroundPath.segments.length)).toAbsolute, withWs)
+            .map(r => if shared then r.putHeaders(varyAccept) else r)
 
       // GraphQL query is embedded in the URI query string when queried via GET
       case req @ GET -> GraphQLPath() :?  QueryMatcher(query) +& OperationNameMatcher(op) +& VariablesMatcher(vars) +& ExtensionsMatcher(exts) =>
@@ -218,24 +225,17 @@ object Routes {
             ).putHeaders(allowed).pure[F]
 
     }
-  }
 
-  /**
-   * Routes for a service with no authentication.
-   */
-  def forOpenService[F[_]: {Async, Logger, Tracer}](
-    service:   GraphQLService[F],
-    wsBuilder: WebSocketBuilder2[F],
-    config:    RoutesConfig = RoutesConfig.Default
-  ): HttpRoutes[F] =
-    forService(service, Authenticator.open[F], wsBuilder, config)
+    wsBuilder =>
+      HttpRoutes.of[F](wsBuilder.fold(httpRoutes(false))(wsb => webSocketRoute(wsb).orElse(httpRoutes(true))))
+  }
 
 }
 
-class HttpRouteHandler[F[_]: {Temporal, Tracer}](
+private[routes] class HttpRouteHandler[F[_]: {Temporal, Tracer}](
   service:      GraphQLService[F],
   context:      RequestContext,
-  level:        IntrospectionLevel,
+  config:       RoutesConfig,
   acceptedType: ResponseMediaType
 ) {
 
@@ -336,8 +336,8 @@ class HttpRouteHandler[F[_]: {Temporal, Tracer}](
   ): F[Response[F]] =
     joinRemote(exts):
       service.request(context, query, op): trace =>
-        service.parse(trace, vars, level).flatMap: parsed =>
-          rejectionFor(parsed, mutationRejection).fold(execute(parsed, trace)(service.query(trace, _)))(reject(trace, _))
+        service.parse(trace, vars, config.introspection).flatMap: parsed =>
+          rejectionFor(parsed, mutationRejection).fold(execute(parsed, trace)(service.query(trace, _, config.slowQueryAfter)))(reject(trace, _))
 
   def oneOffGet(
     query: String,
@@ -414,14 +414,10 @@ class HttpRouteHandler[F[_]: {Temporal, Tracer}](
 
 }
 
-object WsRouteHandler {
-
-  /** The interval between two `ping` frames, and the limit for the `pong` reply of the client. */
-  val DefaultKeepAlive: FiniteDuration =
-    12.seconds
+private[routes] object WsRouteHandler {
 
   /** The subprotocol of the socket, as the `Sec-WebSocket-Protocol` header of the handshake. */
-  private[routes] val SubprotocolHeaders: Headers =
+  val SubprotocolHeaders: Headers =
     Headers(Header.Raw(CIString("Sec-WebSocket-Protocol"), "graphql-transport-ws"))
 
   // The connection_init message payload has authorization information
@@ -442,9 +438,7 @@ object WsRouteHandler {
   private val Ellipsis            = "..."
 
   /**
-   * Shortens the reason of a close frame to the limit of the protocol. A cut can fall inside a
-   * character of several bytes, and the decoder drops the incomplete sequence that it leaves. A
-   * reason over the limit produces no frame at all, so every reason passes through here.
+   * Shortens the reason of a close frame to the limit of the protocol.
    */
   private def closeReason(s: String): String =
     val bytes = s.getBytes(UTF_8)
@@ -458,9 +452,9 @@ object WsRouteHandler {
 
 }
 
-class WsRouteHandler[F[_]: {Temporal as F, Logger as L, Tracer as T}](
+private[routes] class WsRouteHandler[F[_]: {Temporal as F, Logger as L, Tracer as T}](
   resolver:  AuthResolver[F],
-  keepAlive: FiniteDuration = WsRouteHandler.DefaultKeepAlive
+  keepAlive: FiniteDuration
 ) {
   import WsRouteHandler.SubprotocolHeaders
   import WsRouteHandler.closeReason
@@ -473,10 +467,6 @@ class WsRouteHandler[F[_]: {Temporal as F, Logger as L, Tracer as T}](
       case _             => debug"Received message from client: $f"
     }
 
-  // The frame for a reply, and the log line that goes with it. The message is encoded once.
-  // `CloseWith` carries a code that the protocol reserves, so the close frame is well-formed.
-  // A code that http4s rejects produces no frame, and the end of the reply stream still closes
-  // the socket.
   private val toFrames: Pipe[F, Reply, WebSocketFrame] =
     _.evalMapFilter[F, WebSocketFrame] {
       case Reply.Send(m)        =>
@@ -528,10 +518,6 @@ class WsRouteHandler[F[_]: {Temporal as F, Logger as L, Tracer as T}](
             .foreach(messages.offer)
             .concurrently(Stream.fromQueueUnterminated(messages).foreach(handle(connection)))
 
-    // The reply queue and the connection live inside the stream, so fs2 owns their lifetime and
-    // an unopened socket leaks nothing. `mergeHaltBoth` ends the socket when either side ends,
-    // which closes the connection and cancels every subscription. An abrupt disconnect takes the
-    // same path.
     val sendReceive: Pipe[F, WebSocketFrame, WebSocketFrame] = in =>
       for {
         replyQueue <- Stream.eval(Queue.unbounded[F, Reply])

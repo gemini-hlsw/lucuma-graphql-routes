@@ -17,11 +17,8 @@ import scala.concurrent.duration.FiniteDuration
 
 /** Service with no-op metrics and no mapping validation, for suites that do not test metrics. */
 object TestService:
-  def apply(
-    mapping:        Mapping[IO],
-    slowQueryAfter: Option[FiniteDuration] = GraphQLService.DefaultSlowQueryAfter.some
-  )(using Tracer[IO]): GraphQLService[IO] =
-    new GraphQLService[IO](mapping, slowQueryAfter, GraphQLMetrics.noop)
+  def apply(mapping: Mapping[IO])(using Tracer[IO]): GraphQLService[IO] =
+    new GraphQLService[IO](mapping, GraphQLMetrics.noop)
 
   def tracesTestkit: Resource[IO, TracesTestkit[IO]] =
     given LocalProvider[IO, Context] = LocalProvider.fromLiftIO[IO, Context]
@@ -32,11 +29,12 @@ object TestService:
    * end.
    */
   def run(
-    service:       GraphQLService[IO],
-    document:      String,
-    operationName: Option[String] = None
+    service:        GraphQLService[IO],
+    document:       String,
+    operationName:  Option[String] = None,
+    slowQueryAfter: Option[FiniteDuration] = RoutesConfig.DefaultSlowQueryAfter.some
   ): IO[Unit] =
     service.request(RequestContext.empty, document, operationName): trace =>
       service
         .parse(trace, None, IntrospectionLevel.Full)
-        .flatMap(_.toOption.traverse_(service.events(trace, _).compile.drain))
+        .flatMap(_.toOption.traverse_(service.events(trace, _, slowQueryAfter).compile.drain))

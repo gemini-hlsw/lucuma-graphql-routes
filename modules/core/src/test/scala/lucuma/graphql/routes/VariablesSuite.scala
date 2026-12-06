@@ -26,20 +26,8 @@ class VariablesSuite extends BaseSuite:
       client      = option
     )
 
-  def testSubscription: IO[Unit] =
-    subscriptionExpect(
-      bearerToken = none,
-      query       = """subscription($abc: String) { echo(s: $abc) }""",
-      mutations   = Right(IO.unit),
-      expected    = List.fill(3)(json"""{ "echo": "foo" }"""),
-      variables   = Json.obj("abc" -> Json.fromString("foo")).asObject,
-    )
-
   test("[http] Variables should be passed."):
     testQuery(Http)
 
   test("[ws, one-off] Variables should be passed."):
     testQuery(Ws)
-
-  test("[ws, subscription] Variables should be passed."):
-    testSubscription

@@ -6,14 +6,18 @@ package lucuma.graphql.routes
 import cats.effect.IO
 import cats.effect.testkit.TestControl
 import cats.syntax.option.*
+import clue.model.StreamingMessage.FromClient
+import clue.model.json.given
 import fs2.Stream
 import grackle.Result
 import grackle.circe.CirceMapping
 import grackle.syntax.*
 import io.circe.Json
+import io.circe.parser.decode
 import io.opentelemetry.api.common.AttributeKey as JAttributeKey
 import io.opentelemetry.sdk.trace.data.SpanData
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.Logger
 import org.typelevel.otel4s.trace.Tracer
 
 import scala.concurrent.duration.*
@@ -60,15 +64,9 @@ class FullDocumentSuite extends CatsEffectSuite:
   // Runs `document` on the virtual clock with no enclosing span and returns the finished root span.
   private def run(
     document:       String,
-    slowQueryAfter: Option[FiniteDuration] = GraphQLService.DefaultSlowQueryAfter.some
+    slowQueryAfter: Option[FiniteDuration] = RoutesConfig.DefaultSlowQueryAfter.some
   ): IO[SpanData] =
-    TestControl.executeEmbed:
-      TestService.tracesTestkit.use: tk =>
-        for
-          given Tracer[IO] <- tk.tracerProvider.get("test")
-          _                <- TestService.run(TestService(OutcomeMapping, slowQueryAfter), document).attempt
-          spans            <- tk.finishedSpans
-        yield spans.find(_.getAttributes.get(Processing) == "request").get
+    rootSpan(TestService.run(TestService(OutcomeMapping), document, slowQueryAfter = slowQueryAfter).attempt.void)
 
   test("A successful operation carries only the hash of the document."):
     run("query { ok }").map: span =>
@@ -80,14 +78,53 @@ class FullDocumentSuite extends CatsEffectSuite:
     run(doc, OutcomeMapping.SlowTime.some).map: span =>
       assertEquals(span.getAttributes.get(FullDocument), doc)
 
-  test("A query under the slow threshold carries the full document."):
-    val doc = "query { slow }"
-    run(doc, (OutcomeMapping.SlowTime - 1.nano).some).map: span =>
-      assertEquals(span.getAttributes.get(FullDocument), doc)
+  test("A query just under the slow threshold carries no full document."):
+    run("query { slow }", (OutcomeMapping.SlowTime + 1.nano).some).map: span =>
+      assertEquals(Option(span.getAttributes.get(FullDocument)), None)
 
   test("A slow query with no threshold carries no full document."):
     run("query { slow }", none).map: span =>
       assertEquals(Option(span.getAttributes.get(FullDocument)), None)
+
+  // The root span of the request that `use` runs, on the virtual clock.
+  private def rootSpan(use: Tracer[IO] ?=> IO[Unit]): IO[SpanData] =
+    TestControl.executeEmbed:
+      TestService.tracesTestkit.use: tk =>
+        for
+          given Tracer[IO] <- tk.tracerProvider.get("test")
+          _                <- use
+          spans            <- tk.finishedSpans
+        yield spans.find(_.getAttributes.get(Processing) == "request").get
+
+  // Runs `document` through the HTTP handler of routes with `config`.
+  private def runHttp(document: String, config: RoutesConfig): IO[SpanData] =
+    rootSpan:
+      new HttpRouteHandler(TestService(OutcomeMapping), RequestContext.empty, config, ResponseMediaType.GraphQL)
+        .oneOffGet(document, None, None, None)
+        .void
+
+  // Runs `document` over an in-process web socket with `config`.
+  private def runWs(document: String, config: RoutesConfig): IO[SpanData] =
+    given Logger[IO] = BaseSuite.logger
+    val subscribe    =
+      decode[FromClient](s"""{"id":"1","type":"subscribe","payload":{"query":"$document"}}""").fold(throw _, identity)
+    rootSpan:
+      BaseSuite
+        .connectionResource(TestService(OutcomeMapping), config = config)
+        .use: (conn, _) =>
+          conn.receive(FromClient.ConnectionInit()) >> conn.receive(subscribe) >> IO.sleep(1.second)
+
+  private val slowConfig: RoutesConfig = RoutesConfig(slowQueryAfter = OutcomeMapping.SlowTime.some)
+
+  test("[http] RoutesConfig.slowQueryAfter sets the slow threshold."):
+    val doc = "query { slow }"
+    runHttp(doc, slowConfig).map: span =>
+      assertEquals(span.getAttributes.get(FullDocument), doc)
+
+  test("[ws] RoutesConfig.slowQueryAfter sets the slow threshold."):
+    val doc = "query { slow }"
+    runWs(doc, slowConfig).map: span =>
+      assertEquals(span.getAttributes.get(FullDocument), doc)
 
   test("parse compiles under a validation span."):
     TestService.tracesTestkit.use: tk =>

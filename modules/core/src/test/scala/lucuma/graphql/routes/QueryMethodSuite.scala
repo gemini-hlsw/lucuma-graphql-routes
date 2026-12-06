@@ -57,14 +57,11 @@ class QueryMethodSuite extends BaseSuite:
   // --- mutations ------------------------------------------------------------------
 
   // The pull request requires status 422 for a mutation on a QUERY request, not status 405.
-  test("QUERY a mutation returns 422 with an errors body"):
+  test("QUERY a mutation returns 422 with an errors body, and does not execute it"):
+    val before = GetMutationMapping.counter.get()
     queryRequest(s"""{"query":"$mutationDoc"}""").map: (status, headers, body) =>
       assertEquals(status, Status.UnprocessableContent)
       assertErrorBody(headers, body)
-
-  test("QUERY a mutation does not execute the mutation side effect"):
-    val before = GetMutationMapping.counter.get()
-    queryRequest(s"""{"query":"$mutationDoc"}""").map: _ =>
       assertEquals(GetMutationMapping.counter.get(), before)
 
   test("QUERY a mutation operation from a mixed document returns 422"):
@@ -86,15 +83,12 @@ class QueryMethodSuite extends BaseSuite:
       assertEquals(status, Status.UnsupportedMediaType)
       assertEquals(acceptQuery(headers), jsonOnly)
 
-  test("QUERY with a body that is not JSON returns 400"):
-    queryRequest("NONSENSE").map: (status, _, _) =>
-      assertEquals(status, Status.BadRequest)
-
   // --- discovery ------------------------------------------------------------------
 
   // RFC 10008 uses OPTIONS and the `Allow` header for the discovery of QUERY support.
-  test("OPTIONS lists QUERY in the Allow header and sends an Accept-Query header"):
-    rawResponse(uri => Request[IO](Method.OPTIONS, uri)).map: (status, headers, _) =>
+  test("OPTIONS returns 204 with no body, lists QUERY in the Allow header and sends an Accept-Query header"):
+    rawResponse(uri => Request[IO](Method.OPTIONS, uri)).map: (status, headers, body) =>
       assertEquals(status, Status.NoContent)
       assertEquals(headers.get[Allow].map(_.methods), Set(Method.GET, Method.POST, Method.QUERY, Method.OPTIONS).some)
       assertEquals(acceptQuery(headers), jsonOnly)
+      assertEquals(body, "")

@@ -76,7 +76,6 @@ final class OperationCancelSuite extends ConnectionSuite:
 
   test("a client complete for an id that was never used is ignored"):
     replies(complete("99")).map: obt =>
-      assertEquals(countComplete("99")(obt), 0, s"expected no complete for id 99, got $obt")
       assert(!obt.exists(hasId("99")), s"the unknown id produced a message, got $obt")
       assert(!obt.exists(_.isTerminal), s"the unknown id closed the socket, got $obt")
 

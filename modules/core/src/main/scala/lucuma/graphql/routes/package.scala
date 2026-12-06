@@ -29,7 +29,7 @@ private[routes] def joinRemote[F[_]: {Tracer as T}, A](extensions: Option[GraphQ
   val carrier = extensions.traceCarrier
   if carrier.contains("traceparent") then T.joinOrRoot(carrier)(fa) else fa
 
-def mkGraphqlError(p: Problem): GraphQLError =
+private[routes] def mkGraphqlError(p: Problem): GraphQLError =
   GraphQLError(
     p.message,
     NonEmptyList.fromList(p.path.map({
@@ -40,13 +40,13 @@ def mkGraphqlError(p: Problem): GraphQLError =
     p.extensions
   )
 
-def mkGraphqlErrors(problems: NonEmptyChain[Problem]): GraphQLErrors =
+private[routes] def mkGraphqlErrors(problems: NonEmptyChain[Problem]): GraphQLErrors =
   problems.toNonEmptyList.map(mkGraphqlError)
 
-def mkGraphqlErrors(error: Throwable): GraphQLErrors =
+private[routes] def mkGraphqlErrors(error: Throwable): GraphQLErrors =
   NonEmptyList.one(mkGraphqlError(Problem(s"Internal Error: ${error.getMessage}")))
 
-def mkFromServer(r: Result[Json], id: String): Either[FromServer.Error, FromServer.Next] =
+private[routes] def mkFromServer(r: Result[Json], id: String): Either[FromServer.Error, FromServer.Next] =
   r match {
     case Success(json)      => FromServer.Next(id, GraphQLResponse(json.rightIor)).asRight
     case Warning(ps, json)  => FromServer.Next(id, GraphQLResponse(Ior.both(mkGraphqlErrors(ps), json))).asRight

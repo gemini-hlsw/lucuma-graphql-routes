@@ -24,7 +24,7 @@ import org.http4s.headers.`Content-Type`
  *
  * See https://github.com/graphql/graphql-over-http/blob/main/spec/GraphQLOverHTTP.md
  */
-enum ResponseMediaType:
+private[routes] enum ResponseMediaType:
 
   /** The client accepts `application/graphql-response+json`. */
   case GraphQL
@@ -43,7 +43,7 @@ enum ResponseMediaType:
    */
   def contentType(status: Status): `Content-Type` =
     val mediaType =
-      if this == ResponseMediaType.LegacyJson && status.isSuccess then ResponseMediaType.Json
+      if this == ResponseMediaType.LegacyJson && status.responseClass == Status.Successful then ResponseMediaType.Json
       else ResponseMediaType.GraphQLResponseJson
     `Content-Type`(mediaType, Charset.`UTF-8`)
 
@@ -70,7 +70,7 @@ enum ResponseMediaType:
   def errorResponse[F[_]](status: Status, message: String): Response[F] =
     errorResponse[F](status, NonEmptyList.one(message))
 
-object ResponseMediaType:
+private[routes] object ResponseMediaType:
 
   /** The media type for a GraphQL response. */
   val GraphQLResponseJson: MediaType = MediaType.`application/graphql-response+json`
@@ -86,17 +86,12 @@ object ResponseMediaType:
       .fromInt(294)
       .getOrElse(throw new AssertionError("294 Partial Success is a valid status code"))
 
-  @deprecated("Use negotiateOrError, which carries the error message of a 406 response.", "0.14.1")
-  def negotiate(headers: Headers): Option[ResponseMediaType] =
-    negotiateOrError(headers).toOption
-
-
   /**
    * The highest q value that the `Accept` header gives to the media type. A media range that
    * includes the media type counts. The result is `None` when the client does not accept the
    * media type.
    */
-  private[routes] def priority(accept: Accept, mediaType: MediaType): Option[QValue] =
+  def priority(accept: Accept, mediaType: MediaType): Option[QValue] =
     accept.values.toList
       .filter(entry => entry.mediaRange.satisfiedBy(mediaType) && entry.qValue > QValue.Zero)
       .map(_.qValue)

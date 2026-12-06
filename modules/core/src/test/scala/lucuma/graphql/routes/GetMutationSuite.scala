@@ -65,17 +65,12 @@ class GetMutationSuite extends BaseSuite:
 
   // The specification requires status 405, the `Allow` header, and a well-formed GraphQL
   // response body with the GraphQL media type.
-  test("GET a mutation returns 405 with Allow: POST and a GraphQL errors body"):
+  test("GET a mutation returns 405 with Allow: POST and a GraphQL errors body, and does not execute it"):
+    val before = GetMutationMapping.counter.get()
     jsonGet("query" -> mutationDoc).map: (status, headers, body) =>
       assertEquals(status, Status.MethodNotAllowed)
       assertEquals(headers.get[Allow], Some(Allow(Method.POST)))
       assertErrorBody(headers, body)
-
-  // This is the most important assertion: the mutation side-effect must NOT
-  // happen when the request is rejected at the HTTP layer.
-  test("GET a mutation does not execute the mutation side effect"):
-    val before = GetMutationMapping.counter.get()
-    jsonGet("query" -> mutationDoc).map: _ =>
       assertEquals(GetMutationMapping.counter.get(), before,
         "Counter must not change when a mutation is rejected via GET")
 

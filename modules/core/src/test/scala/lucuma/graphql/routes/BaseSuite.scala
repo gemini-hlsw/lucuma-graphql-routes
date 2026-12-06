@@ -102,7 +102,7 @@ abstract class BaseSuite extends CatsEffectSuite:
   given Tracer[IO] = Tracer.noop[IO]
 
   private def httpApp: Resource[IO, WebSocketBuilder2[IO] => HttpApp[IO]] =
-    Resource.pure(Routes.forService(graphQLService, authenticator, _, routesConfig).orNotFound)
+    Resource.pure(GraphQLRoutes.fromService(graphQLService, authenticator, routesConfig).routes(_).orNotFound)
 
   private def server: Resource[IO, Server] =
     httpApp.flatMap: app =>
@@ -110,7 +110,7 @@ abstract class BaseSuite extends CatsEffectSuite:
         .default[IO]
         .withPort(port"0")
         .withHttpWebSocketApp(app)
-        .withShutdownTimeout(Duration.Zero)
+        .withShutdownTimeout(250.millis)
         .build
 
   // The URI of the endpoint at the given path. The path can have more than one segment.
@@ -162,6 +162,10 @@ abstract class BaseSuite extends CatsEffectSuite:
   // The `errors` list of a response body, or an empty list if there is none.
   protected def errorsOf(body: Json): List[Json] =
     body.hcursor.downField("errors").as[List[Json]].getOrElse(Nil)
+
+  // The messages of the `errors` list of a response body.
+  protected def messagesOf(body: Json): List[String] =
+    errorsOf(body).flatMap(_.hcursor.downField("message").as[String].toOption)
 
   // Assert that the response carries the GraphQL media type and a non-empty `errors` list, that
   // each error has a message, and that it carries no `data` entry.

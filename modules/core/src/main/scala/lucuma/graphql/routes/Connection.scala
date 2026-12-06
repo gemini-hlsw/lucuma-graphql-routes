@@ -19,11 +19,8 @@ import clue.model.StreamingMessage.*
 import clue.model.StreamingMessage.FromClient.*
 import clue.model.StreamingMessage.FromServer.*
 import grackle.Operation
-import grackle.QueryCompiler.IntrospectionLevel
 import grackle.Result.*
 import io.circe.JsonObject
-import org.http4s.ParseResult
-import org.http4s.headers.Authorization
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.syntax.*
 import org.typelevel.otel4s.trace.SpanKind
@@ -32,7 +29,7 @@ import org.typelevel.otel4s.trace.Tracer
 import scala.concurrent.duration.*
 
 /** A web-socket connection that receives messages from a client and processes them. */
-sealed trait Connection[F[_]] {
+private[routes] sealed trait Connection[F[_]] {
 
   /**
    * Accept a message from the client and process it, possibly changing state and sending messages
@@ -53,7 +50,7 @@ sealed trait Connection[F[_]] {
 
 }
 
-object Connection {
+private[routes] object Connection {
 
   /**
    * Connection is a state machine that (typically) transitions from states `PendingInit` to
@@ -68,13 +65,12 @@ object Connection {
       (this, action.as(none[GraphQLWSError]))
 
     /**
-     * Initial state. It waits for the `connection_init` message that (optionally) carries the user
-     * authorization header.
+     * Initial state. It waits for the `connection_init` message, which can carry credentials.
      */
     case PendingInit()
 
     /**
-     * The `connection_init` message arrived and the service lookup for its authorization data is in
+     * The `connection_init` message arrived and the service lookup for its credentials is in
      * flight.
      */
     case Initializing()
@@ -98,8 +94,7 @@ object Connection {
   private enum Event[F[_]]:
 
     /**
-     * A `connection_init` message from a client. The service lookup for its authorization data has
-     * not run yet. The protocol allows one such message per connection.
+     * A `connection_init` message from a client. The protocol allows only one per connection.
      */
     case InitRequested(connectionProps: Option[JsonObject])
 
@@ -211,11 +206,11 @@ object Connection {
 
   /** Handles an event of the `Connected` state. */
   private def handleConnected[F[_]: {MonadThrow as F, Tracer}](
-    send:  Reply => F[Unit],
-    poll:  Poll[F],
-    level: IntrospectionLevel,
-    state: ConnectionState.Connected[F],
-    event: Event[F]
+    send:   Reply => F[Unit],
+    poll:   Poll[F],
+    config: RoutesConfig,
+    state:  ConnectionState.Connected[F],
+    event:  Event[F]
   ): Transition[F] = {
 
     // A close stops every operation first. `flatModifyFull` can recompute this transition, so the
@@ -230,7 +225,7 @@ object Connection {
         close(GraphQLWSError.TooManyInitializationRequests.some)
 
       case Event.Start(id, request) =>
-        (state, startOperation(send, level, state, id, request))
+        (state, startOperation(send, config, state, id, request))
 
       case Event.Stop(id) =>
         state.staying(poll(state.subscriptions.remove(id)))
@@ -278,7 +273,7 @@ object Connection {
    */
   private def startOperation[F[_]: {MonadThrow as F, Tracer as T}](
     send:    Reply => F[Unit],
-    level:   IntrospectionLevel,
+    config:  RoutesConfig,
     state:   ConnectionState.Connected[F],
     id:      String,
     request: GraphQLRequest[JsonObject]
@@ -294,7 +289,7 @@ object Connection {
       // The root span ends with the operation, so it covers a whole subscription.
       def add(trace: OperationTrace[F], op: Operation): F[Option[GraphQLWSError]] =
         state.subscriptions
-          .add(id, service.events(trace, op), trace.end)
+          .add(id, service.events(trace, op, config.slowQueryAfter), trace.end)
           .flatMap: added =>
             if added then none[GraphQLWSError].pure[F]
             else
@@ -303,7 +298,7 @@ object Connection {
                 .as(GraphQLWSError.SubscriberAlreadyExists(id).some)
 
       def run(trace: OperationTrace[F]): F[Option[GraphQLWSError]] =
-        service.parse(trace, request.variables, level).flatMap {
+        service.parse(trace, request.variables, config.introspection).flatMap {
           case Success(op)        => add(trace, op)
           case Warning(_, op)     => add(trace, op) // Warnings on start are lost
           case Failure(ps)        =>
@@ -358,70 +353,40 @@ object Connection {
                 handlePendingInit(reply, cp => poll(authorize(cp)), event)
               case s @ ConnectionState.Initializing()     => handleInitializing(reply, s, event)
               case s @ ConnectionState.Connected(_, _, _) =>
-                handleConnected(reply, poll, resolver.config.introspection, s, event)
+                handleConnected(reply, poll, resolver.config, s, event)
               case s @ ConnectionState.Closed()           => handleClosed(s, event)
             }
           }
           .flatMap(_.traverse_(err => handle(Event.Close(err.some))))
 
-      def parseAuthorization(
-        connectionProps: JsonObject
-      ): Option[ParseResult[Authorization]] =
-        connectionProps("Authorization")
-          .flatMap(_.asString)
-          .map(Authorization.parse)
-
       /**
        * Connection initialization upon receipt of a `connection_init` message. It runs as the
        * action of the `PendingInit` transition, because a state transition cannot run its effects:
-       * the user lookup for the authentication data, and the creation of the Subscriptions object.
-       * A successful lookup fires `Initialized`, which moves the machine to `Connected`.
+       * the user lookup for the credentials, and the creation of the Subscriptions object. A
+       * successful lookup fires `Initialized`, which moves the machine to `Connected`.
        *
        * @param connectionProps
-       *   properties extracted from the `connection_init` payload
+       *   the payload of the `connection_init` message, which the authenticator reads
        * @return
        *   the error that must close the connection, if any
        */
       def authorize(connectionProps: Option[JsonObject]): F[Option[GraphQLWSError]] =
-        T.span("connection.init").surround {
+        T.span("connection.init").surround:
+          resolver
+            .resolve(Credentials.WebSocket(connectionProps))
+            .flatMap:
 
-          // Resolve the authorization and start a subscription
-          def trySubscribe(opAuth: Option[Authorization]): F[Option[GraphQLWSError]] =
-            resolver
-              .resolve(opAuth)
-              .flatMap:
+              // The client can run operations. Move to `Connected`.
+              case Right((svc, ctx)) =>
+                T.withCurrentSpanOrNoop:
+                  _.addAttributes(ctx.attributes) >>
+                    Subscriptions(supervisor, msg => reply(Reply.Send(msg)))
+                      .flatMap(s => handle(Event.Initialized(svc, ctx, s)))
+                      .as(none[GraphQLWSError])
 
-                // The client can run operations. Move to `Connected`.
-                case Right((svc, ctx)) =>
-                  T.withCurrentSpanOrNoop:
-                    _.addAttributes(ctx.attributes) >>
-                      Subscriptions(supervisor, msg => reply(Reply.Send(msg)))
-                        .flatMap(s => handle(Event.Initialized(svc, ctx, s)))
-                        .as(none[GraphQLWSError])
-
-                // The routes turn the client away. The protocol reserves 4403 for this.
-                case Left(message) =>
-                  GraphQLWSError.Forbidden(message).some.pure[F]
-
-          // Either subscribe or error out, based on the Authorization property (if any)
-          connectionProps.flatMap(parseAuthorization) match {
-
-            // Authorization header is present and well-formed
-            case Some(Right(auth)) =>
-              trySubscribe(auth.some)
-
-            // Authorization header is missing
-            case None =>
-              trySubscribe(none)
-
-            // Authorization header is present but malformed.
-            case Some(Left(_)) =>
-              val message = "Authorization property is malformed."
-              resolver.logMalformed(message).as(GraphQLWSError.Forbidden(message).some)
-
-          }
-
-        }
+              // The routes turn the client away. The protocol reserves 4403 for this.
+              case Left(message) =>
+                GraphQLWSError.Forbidden(message).some.pure[F]
 
       /** If the wait time expires before `connection_init` arrives, the connection closes. */
       val initTimer: F[Unit] = F.sleep(ConnectionInitWaitTimeout) *> handle(Event.InitTimedOut())

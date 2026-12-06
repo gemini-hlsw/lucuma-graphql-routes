@@ -3,12 +3,20 @@
 
 package lucuma.graphql.routes
 
-object Playground {
+private[routes] object Playground {
 
+  /**
+   * @param wsPath
+   *   the path of the web socket endpoint. With `None`, the page has no subscription client.
+   */
   def apply(
     graphQLPath: String,
-    wsPath:      String
+    wsPath:      Option[String]
   ): String =
+    // Without a web socket endpoint, the page does not load graphql-ws.
+    val subscriptionClient = wsPath.fold("")(p => s"subscriptionClient: createClient({ url: '$p' }),")
+    val wsImport           = wsPath.fold("")(_ => "import { createClient } from 'graphql-ws';")
+    val wsImportMap        = wsPath.fold("")(_ => """"graphql-ws": "https://esm.sh/graphql-ws@6.4.2",""")
     // https://github.com/graphql/graphiql/tree/main/examples/graphiql-cdn
     s"""|<!doctype html>
         |<html lang="en">
@@ -91,19 +99,8 @@ object Playground {
         |          "@graphiql/react": "https://esm.sh/@graphiql/react@1.0.2?standalone&external=react,react-dom,graphql,@graphiql/toolkit,@emotion/is-prop-valid",
         |          "@graphiql/toolkit": "https://esm.sh/@graphiql/toolkit@1.0.1?standalone&external=graphql",
         |          "graphql": "https://esm.sh/graphql@17.1.0",
-        |          "graphql-ws": "https://esm.sh/graphql-ws@6.4.2",
+        |          $wsImportMap
         |          "@emotion/is-prop-valid": "data:text/javascript,"
-        |        },
-        |        "integrity": {
-        |          "https://esm.sh/react@19.3.1": "sha384-ut1U+oIs0ClaOE7uF1+DZAaHVvYvEJZME3mUuqn95yVqQ70a+8u2LN2LD37JgJkO",
-        |          "https://esm.sh/react-dom@19.3.1": "sha384-FKbbSw/nINZRM0ej/iwjfXbJeAZMJdBKqKmn/I+aIM4Io5qupmM8sZJxaJZDO0sv",
-        |          "https://esm.sh/graphiql@6.0.1": "sha384-l5WEWNn2rXt8weGDnQhKPCwNjGcnMcKvMgAMsTyLUgOa+SW+L33iARiFkU9ANjYm",
-        |          "https://esm.sh/graphiql@6.0.1/setup-workers/esm.sh?deps=@graphiql/react@1.0.2": "sha384-VVBbJdhuhI9iFxrgKgLiRdSgID2VrBVN/39iCObAUzIKnjAesl4iH2u4QkOM435C",
-        |          "https://esm.sh/graphiql@6.0.1?standalone&external=react,react-dom,@graphiql/react,graphql": "sha384-QtaP5o0h9IgfUFNxM4IMKTUY13lZZMCQxQT36Urb76+Nb4zhU3hojmdMaYyELzMK",
-        |          "https://esm.sh/@graphiql/react@1.0.2?standalone&external=react,react-dom,graphql,@graphiql/toolkit,@emotion/is-prop-valid": "sha384-l7ukmrEncCH4OVE82rB/fvROXefPrD96+msChs3WAc4GNgXTQHE2Bu7dofHoJyNE",
-        |          "https://esm.sh/@graphiql/toolkit@1.0.1?standalone&external=graphql": "sha384-LJfJElsaFLvP+2p/Cv6GTlXk88pgwUa6vLWpPyyH1KAaiN5DqnxqSg261OtgXolz",
-        |          "https://esm.sh/graphql@17.1.0": "sha384-hdUYl3n29QjYvHsW+Ytx5SmSpSVSoLFp2IN/zVmKJCSWHtHWJuoxez3Az1mFbBTC",
-        |          "https://esm.sh/graphql-ws@6.4.2": "sha384-lkAC8HKJvBQzRRZ0RTRrBgbj2BHEcEfXoe0v8/ycIcEvQAYdspFizCMcWmo9JLkL"
         |        }
         |      }
         |    </script>
@@ -112,12 +109,12 @@ object Playground {
         |      import ReactDOM from 'react-dom/client';
         |      import { GraphiQL } from 'graphiql';
         |      import { createTransport } from '@graphiql/toolkit';
-        |      import { createClient } from 'graphql-ws';
+        |      $wsImport
         |      import 'graphiql/setup-workers/esm.sh';
         |
         |      const transport = createTransport({
         |        url: '$graphQLPath',
-        |        subscriptionClient: createClient({ url: '$wsPath' }),
+        |        $subscriptionClient
         |      });
         |
         |      function App() {

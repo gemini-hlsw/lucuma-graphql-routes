@@ -9,7 +9,7 @@ import clue.model.StreamingMessage.FromServer
  * An item on the reply queue of a connection. `CloseWith` and `End` are terminal: the reply
  * stream ends after either of them, which closes the socket and stops the keepalive stream.
  */
-enum Reply:
+private[routes] enum Reply:
 
   /** A GraphQL message for the client. */
   case Send(message: FromServer)
