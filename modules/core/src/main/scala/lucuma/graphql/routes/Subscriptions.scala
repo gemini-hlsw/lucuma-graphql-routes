@@ -21,7 +21,7 @@ import io.circe.Json
 import org.typelevel.log4cats.Logger
 
 /** The active GraphQL operations of a connection, in effect type F. */
-trait Subscriptions[F[_]] {
+private[routes] trait Subscriptions[F[_]] {
 
   /**
    * Adds a new operation receiving events from the provided `Stream`. A query or mutation is a
@@ -54,7 +54,7 @@ trait Subscriptions[F[_]] {
 
 }
 
-object Subscriptions {
+private[routes] object Subscriptions {
 
   /**
    * Tracks a single client operation.

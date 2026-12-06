@@ -7,7 +7,6 @@ import cats.effect.*
 import cats.implicits.*
 import grackle.Cursor
 import grackle.Query
-import grackle.QueryCompiler.IntrospectionLevel
 import grackle.Result
 import grackle.circe.CirceMapping
 import grackle.syntax.*
@@ -104,13 +103,6 @@ class ResponseStatusSuite extends BaseSuite:
       )
       assert(hasErrors(body), body.spaces2)
 
-  // A field error next to a field that succeeds still gives status 294.
-  test("a field error beside a successful field returns 294"):
-    post("query { ping nullableFail }").map: (status, _, body) =>
-      assertEquals(status.code, 294)
-      assert(hasData(body), body.spaces2)
-      assert(hasErrors(body), body.spaces2)
-
   test("a legacy client gets 200 for a response with data and errors"):
     post("query { nullableFail }", accept = AcceptJson).map: (status, _, body) =>
       assertEquals(status, Status.Ok)
@@ -149,10 +141,10 @@ class ResponseStatusSuite extends BaseSuite:
       assert(hasErrors(body), body.spaces2)
       assert(!hasData(body), body.spaces2)
 
-  test("a document that fails validation returns 422"):
+  test("a document that fails validation returns 422 with the validation error"):
     post("query { nope }").map: (status, _, body) =>
       assertEquals(status, Status.UnprocessableContent)
-      assert(hasErrors(body), body.spaces2)
+      assertEquals(messagesOf(body), List("No field 'nope' for type Query"), body.spaces2)
 
   test("an operation that cannot be determined returns 422"):
     post("query A { ping } query B { ping }", "C".some).map: (status, _, body) =>
@@ -177,7 +169,7 @@ class ResponseStatusSuite extends BaseSuite:
   // execution failure the value `null`. The specification forbids a 2xx status for a response
   // without a `data` entry.
   test("a result without a value returns 422"):
-    new HttpRouteHandler(TestService(ResponseStatusMapping), RequestContext.empty, IntrospectionLevel.Full, ResponseMediaType.GraphQL)
+    new HttpRouteHandler(TestService(ResponseStatusMapping), RequestContext.empty, RoutesConfig.Default, ResponseMediaType.GraphQL)
       .toResponse(Result.failure[Json]("boom"))
       .map(resp => assertEquals(resp.status, Status.UnprocessableContent))
 

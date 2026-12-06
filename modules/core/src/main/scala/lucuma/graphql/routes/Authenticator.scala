@@ -4,48 +4,33 @@
 package lucuma.graphql.routes
 
 import cats.Applicative
-import cats.Functor
-import cats.Monad
-import cats.data.OptionT
-import cats.effect.Temporal
 import cats.syntax.all.*
 import org.http4s.headers.Authorization
 
-import scala.concurrent.duration.FiniteDuration
-
 /**
- * Turns the `Authorization` header of a request, or the `Authorization` property of a
- * `connection_init` message, into an `Auth` result. One instance serves the whole server.
+ * Turns the credentials of a client into an `Auth` result. One instance serves the whole server.
  */
 trait Authenticator[F[_]]:
 
-  def authenticate(auth: Option[Authorization]): F[Auth]
-
-  /** This authenticator with a cache of its results. */
-  def cached(ttl: FiniteDuration)(using Temporal[F]): F[Authenticator[F]] =
-    AuthCache.timed[F](AuthCacheConfig(ttl)).map(cachedWith)
-
-  /** This authenticator with a provided cache. */
-  def cachedWith(cache: AuthCache[F])(using Monad[F]): Authenticator[F] =
-    Authenticator: h =>
-      OptionT(cache.get(h)).getOrElseF(authenticate(h).flatTap(cache.put(h, _)))
+  def authenticate(credentials: Credentials[F]): F[Auth]
 
 object Authenticator:
 
-  def apply[F[_]](f: Option[Authorization] => F[Auth]): Authenticator[F] =
-    new Authenticator[F]:
-      def authenticate(auth: Option[Authorization]): F[Auth] = f(auth)
-
-  /**
-   * Builds an authenticator from a context lookup.
-   */
-  def fromOptionF[F[_]: Functor](
-    f: Option[Authorization] => F[Option[RequestContext]]
-  ): Authenticator[F] =
-    apply(h => f(h).map(Auth.fromOption))
+  def apply[F[_]](f: Credentials[F] => F[Auth]): Authenticator[F] =
+    f(_)
 
   /**
    * Authenticates all clients with empty context.
    */
   def open[F[_]: Applicative]: Authenticator[F] =
     apply(_ => Auth.Authenticated(RequestContext.empty).pure[F])
+
+  /**
+   * Gives `f` the parsed `Authorization` value of the credentials. A value that does not parse
+   * gives `Auth.Denied`, and `f` does not run.
+   */
+  def authorization[F[_]: Applicative](f: Option[Authorization] => F[Auth]): Authenticator[F] =
+    apply: credentials =>
+      credentials.authorization.traverse(Authorization.parse) match
+        case Right(auth) => f(auth)
+        case Left(_)     => Auth.Denied(s"${credentials.authorizationField} is malformed.").pure[F]

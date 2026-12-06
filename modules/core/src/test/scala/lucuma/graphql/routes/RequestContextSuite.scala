@@ -57,7 +57,7 @@ class RequestContextSuite extends BaseSuite:
     TestService(ContextMapping)
 
   override def authenticator: Authenticator[IO] =
-    Authenticator[IO]:
+    Authenticator.authorization[IO]:
       case Some(Authorization(Credentials.Token(AuthScheme.Bearer, t))) =>
         IO.pure(Auth(Env("user" -> t)))
       case _                                                            => IO.pure(Auth.Denied("Access denied."))

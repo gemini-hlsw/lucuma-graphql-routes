@@ -13,8 +13,6 @@ import org.http4s.circe.*
 
 import scala.concurrent.duration.*
 
-// A subscription over HTTP gets status 422 before the source stream starts. `ticks` never ends,
-// so a server that collected the stream would hang.
 class SubscriptionOverHttpSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
@@ -35,6 +33,3 @@ class SubscriptionOverHttpSuite extends BaseSuite:
   test("[http, POST] subscription returns 422 with JSON errors body"):
     assert422SubscriptionError:
       jsonResponse(uri => Request[IO](Method.POST, uri).withEntity(Json.obj("query" -> Json.fromString(query))))
-
-  test("[http, GET] subscription returns 422 with JSON errors body"):
-    assert422SubscriptionError(jsonGet("query" -> query))

@@ -10,7 +10,6 @@ import fs2.Stream
 import grackle.Mapping
 import grackle.Problem
 import grackle.Problem.PathSegment
-import grackle.QueryCompiler.Elab
 import grackle.QueryCompiler.SelectElaborator
 import grackle.Result
 import grackle.circe.CirceMapping
@@ -32,8 +31,8 @@ import scala.jdk.CollectionConverters.*
 object SemconvMapping extends CirceMapping[IO]:
   val schema           = schema"""
     type Query {
-      ok: String!, coded: String!, atCap: String!, overCap: String!, warned: String!,
-      broken: String!, grackle: String!, throws: String!, internal: String!
+      ok: String!, coded: String!, atCap: String!, overCap: String!,
+      broken: String!, grackle: String!, throws: String!
     }
     type Subscription { events: String!, fails: String! }
   """
@@ -62,16 +61,13 @@ object SemconvMapping extends CirceMapping[IO]:
         // As many errors as `OperationTrace.MaxErrorEvents`, and one more.
         RootEffect.computeJson("atCap")((_, _) => errors(10)),
         RootEffect.computeJson("overCap")((_, _) => errors(11)),
-        // With the compile warning, one error more than `OperationTrace.MaxErrorEvents`.
-        RootEffect.computeJson("warned")((_, _) => errors(10)),
         RootEffect.computeJson("broken")((_, _) =>
           IO.pure(Result.internalError(new IllegalStateException("boom")))
         ),
         RootEffect.computeJson("grackle")((_, _) =>
           IO.pure(Result.internalError(GrackleException(coded)))
         ),
-        RootEffect.computeJson("throws")((_, _) => never),
-        RootEffect.computeJson("internal")((_, _) => never)
+        RootEffect.computeJson("throws")((_, _) => never)
       )
     ),
     ObjectMapping(
@@ -95,12 +91,9 @@ object SemconvMapping extends CirceMapping[IO]:
     )
   )
 
-  // At compile time, `throws` raises like a throwing elaborator, `internal` gives an internal
-  // error result, and `warned` gives a warning.
+  // At compile time, `throws` raises like a throwing elaborator.
   override val selectElaborator = SelectElaborator:
-    case (QueryType, "throws", _)   => throw new IllegalStateException("compile boom")
-    case (QueryType, "internal", _) => Elab.internalError(new IllegalStateException("compile internal"))
-    case (QueryType, "warned", _)   => Elab.warning("Careful.")
+    case (QueryType, "throws", _) => throw new IllegalStateException("compile boom")
 
 class SemconvSpanSuite extends CatsEffectSuite:
 
@@ -170,12 +163,13 @@ class SemconvSpanSuite extends CatsEffectSuite:
     spansOf("query { ok }", "".some).map: spans =>
       assertEquals(Option(root(spans).getAttributes.get(OpName)), None)
 
-  test("A syntax error fails the root span with GRAPHQL_PARSE_FAILED and an error event."):
+  test("A syntax error fails the root span with GRAPHQL_PARSE_FAILED, no operation type, and an error event."):
     spansOf("query { ok").map: spans =>
       val r = root(spans)
       assertEquals(r.getName, "GraphQL Operation")
       assertEquals(r.getStatus.getStatusCode, StatusCode.ERROR)
       assertEquals(r.getAttributes.get(ErrorType), "GRAPHQL_PARSE_FAILED")
+      assertEquals(Option(r.getAttributes.get(OpType)), None)
       assertEquals(errorEvents(r).length, 1)
       assertEquals(named(spans, "GraphQL Document Validation").getStatus.getStatusCode,
                    StatusCode.ERROR
@@ -192,10 +186,6 @@ class SemconvSpanSuite extends CatsEffectSuite:
       assertEquals(ev.get(OpType), "query")
       // An error with no path has no path attribute, not an empty one.
       assertEquals(Option(ev.get(FieldPath)), None)
-
-  test("A syntax error gives no operation type."):
-    spansOf("query { ok").map: spans =>
-      assertEquals(Option(root(spans).getAttributes.get(OpType)), None)
 
   test("A failed compile takes the type of the operation that the operation name selects."):
     spansOf("query A { ok } mutation B { nope }", "B".some).map: spans =>

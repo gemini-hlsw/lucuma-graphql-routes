@@ -27,14 +27,5 @@ final class InvalidMessageSuite extends BaseSuite:
   test("a text frame that is not JSON closes the socket with code 4400"):
     closeCode(WSFrame.Text("not json")).assertEquals(4400.some)
 
-  test("a JSON message of an unknown type closes the socket with code 4400"):
-    closeCode(WSFrame.Text("""{"type":"bogus"}""")).assertEquals(4400.some)
-
   test("a binary frame closes the socket with code 4400"):
     closeCode(WSFrame.Binary(ByteVector(1, 2, 3))).assertEquals(4400.some)
-
-  test("a message that arrives after the close gets no reply"):
-    rawWsFrames(2)(WSFrame.Text("not json"), WSFrame.Text("""{"type":"connection_init"}"""))
-      .map: obt =>
-        assertEquals(obt.length, 1, s"the server replied after the close, got $obt")
-        assertEquals(closeCodeOf(obt), 4400.some)

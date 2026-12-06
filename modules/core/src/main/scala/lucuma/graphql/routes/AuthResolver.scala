@@ -5,9 +5,6 @@ package lucuma.graphql.routes
 
 import cats.effect.Temporal
 import cats.syntax.all.*
-import org.http4s.Header
-import org.http4s.Headers
-import org.http4s.headers.Authorization
 import org.typelevel.log4cats.Logger
 
 /**
@@ -27,24 +24,12 @@ private[routes] class AuthResolver[F[_]: {Temporal, Logger}](
   /** Default message for a refusal that carries no message of its own. */
   private val AccessDenied = "Access denied."
 
-  /**
-   * Resolves the `Authorization` header of an HTTP request. Headers that can't be parsed are logged.
-   */
-  def resolve(headers: Headers): F[Either[String, (GraphQLService[F], RequestContext)]] =
-    val auth = headers.get[Authorization]
-    Logger[F]
-      .warn("Authorization header is malformed, continuing with no credentials")
-      .whenA(auth.isEmpty && headers.get(Header[Authorization].name).isDefined) >>
-      resolve(auth)
-
-  /**
-   * @return the service and the context on the right, or the message of the refusal on the left
-   */
-  def resolve(auth: Option[Authorization]): F[Either[String, (GraphQLService[F], RequestContext)]] =
+  /** Gives the service and context in a `Right`, or the refusal message in a `Left`. */
+  def resolve(credentials: Credentials[F]): F[Either[String, (GraphQLService[F], RequestContext)]] =
     authenticator
-      .authenticate(auth)
+      .authenticate(credentials)
       .flatTap:
-        case Auth.Denied(message) => logDenial(auth.fold("no credentials")(a => s"scheme ${a.credentials.authScheme}"), message)
+        case Auth.Denied(message) => logDenial(credentials.source, message)
         case _                    => ().pure[F]
       .map:
 
@@ -60,12 +45,8 @@ private[routes] class AuthResolver[F[_]: {Temporal, Logger}](
         case Auth.Denied(message) =>
           message.asLeft
 
-  /** Logs credentials that do not parse, such as a malformed `connection_init` property. */
-  def logMalformed(reason: String): F[Unit] =
-    logDenial("malformed credentials", reason)
-
-  // Logs the credential type and the reason, never the credentials. The reason is truncated.
-  private def logDenial(credentials: String, message: String): F[Unit] =
+  // Logs the source and the reason, never the credentials. The reason is truncated.
+  private def logDenial(source: String, message: String): F[Unit] =
     val max    = 256
     val reason = if message.length > max then message.take(max) + "..." else message
-    Logger[F].warn(s"Authentication denied ($credentials): $reason")
+    Logger[F].warn(s"Authentication denied ($source): $reason")

@@ -12,10 +12,8 @@ import grackle.Env
 import io.circe.Json
 import io.circe.JsonObject
 import munit.CatsEffectSuite
-import org.http4s.Credentials
 import org.http4s.Header
-import org.http4s.Headers
-import org.http4s.headers.Authorization
+import org.http4s.Request
 import org.typelevel.ci.CIString
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.testing.TestingLogger
@@ -39,10 +37,17 @@ class AuthResolverSuite extends CatsEffectSuite:
   private val anonymous: Authenticator[IO] =
     Authenticator[IO](_ => IO.pure(Auth.Anonymous))
 
+  // Parses the `Authorization` value, then treats every client as anonymous.
+  private val parsingAnonymous: Authenticator[IO] =
+    Authenticator.authorization[IO](_ => IO.pure(Auth.Anonymous))
+
   private val Secret: String = "not-a-real-token-1234"
 
-  private val bearer: Option[Authorization] =
-    Authorization(Credentials.Token(CIString("Bearer"), Secret)).some
+  private val noPayload: Credentials[IO] =
+    Credentials.WebSocket(None)
+
+  private val httpRequest: Credentials[IO] =
+    Credentials.Http(Request[IO]())
 
   private def denied(message: String): Authenticator[IO] =
     Authenticator[IO](_ => IO.pure(Auth.Denied(message)))
@@ -60,73 +65,61 @@ class AuthResolverSuite extends CatsEffectSuite:
   test("An authenticated result gives the real service and its context."):
     val ctx = RequestContext(Env("user" -> "bob"))
     resolver(Authenticator[IO](_ => IO.pure(Auth.Authenticated(ctx))), AnonymousPolicy.IntrospectionOnly)
-      .resolve(None)
+      .resolve(noPayload)
       .map:
         case Right((s, c)) => assert(s eq service); assertEquals(c, ctx)
         case Left(m)       => fail(s"Expected a service, got $m")
 
   test("An anonymous result with IntrospectionOnly gives a different service and an empty context."):
     resolver(anonymous, AnonymousPolicy.IntrospectionOnly)
-      .resolve(None)
+      .resolve(noPayload)
       .map:
         case Right((s, c)) => assert(!(s eq service)); assertEquals(c, RequestContext.empty)
         case Left(m)       => fail(s"Expected a service, got $m")
 
   test("An anonymous result with Allow gives the real service and an empty context."):
     resolver(anonymous, AnonymousPolicy.Allow)
-      .resolve(None)
+      .resolve(noPayload)
       .map:
         case Right((s, c)) => assert(s eq service); assertEquals(c, RequestContext.empty)
         case Left(m)       => fail(s"Expected a service, got $m")
 
   test("An anonymous result with Deny gives the standard message."):
     resolver(anonymous, AnonymousPolicy.Deny)
-      .resolve(None)
+      .resolve(noPayload)
       .assertEquals(Left("Access denied."): Either[String, (GraphQLService[IO], RequestContext)])
 
   test("A denied result gives its own message."):
     resolver(denied("bad token"), AnonymousPolicy.Allow)
-      .resolve(None)
+      .resolve(noPayload)
       .assertEquals(Left("bad token"))
 
   test("The introspection service is built once."):
     val r = resolver(anonymous, AnonymousPolicy.IntrospectionOnly)
-    (r.resolve(None), r.resolve(None)).mapN: (a, b) =>
+    (r.resolve(noPayload), r.resolve(noPayload)).mapN: (a, b) =>
       assert(a.toOption.get._1 eq b.toOption.get._1)
 
-  test("A denied result logs a warning with the reason and the scheme, but not the credentials."):
+  test("A denied connection_init logs a warning with the reason and the source."):
     logging(denied("Access denied: token expired")).flatMap: (r, logged) =>
-      r.resolve(bearer) >> logged.map: ms =>
+      r.resolve(noPayload) >> logged.map: ms =>
         val ws = warnings(ms)
         assertEquals(ws.length, 1, ms)
         assert(ws.head.contains("Access denied: token expired"), ws.head)
-        assert(ws.head.contains("Bearer"), ws.head)
-        assert(!ms.exists(_.message.contains(Secret)), ms)
+        assert(ws.head.contains("connection_init"), ws.head)
 
   test("A long reason is cut, with a marker."):
-    logging(denied("x" * 256 + "tail")).flatMap: (r, logged) =>
-      r.resolve(bearer) >> logged.map: ms =>
+    logging(denied("x" * 256 + "y")).flatMap: (r, logged) =>
+      r.resolve(httpRequest) >> logged.map: ms =>
         val ws = warnings(ms)
         assertEquals(ws.length, 1, ms)
         assert(ws.head.endsWith("x" * 256 + "..."), ws.head)
-        assert(!ws.head.contains("tail"), ws.head)
-
-  test("A malformed Authorization header logs a warning, and the request goes on without credentials."):
-    val malformed = Headers(Header.Raw(CIString("Authorization"), s"@@@ $Secret"))
-    logging(anonymous).flatMap: (r, logged) =>
-      r.resolve(malformed).flatMap: res =>
-        assert(res.isRight, res)
-        logged.map: ms =>
-          val ws = warnings(ms)
-          assertEquals(ws.length, 1, ms)
-          assert(ws.head.contains("malformed"), ws.head)
-          assert(!ms.exists(_.message.contains(Secret)), ms)
+        assert(!ws.head.contains("y"), ws.head)
 
   test("A malformed Authorization property of connection_init closes the socket with 4403 and logs a warning."):
     val props = JsonObject("Authorization" -> Json.fromString(s"@@@ $Secret"))
     TestControl.executeEmbed:
       for
-        (r, logged) <- logging(anonymous)
+        (r, logged) <- logging(parsingAnonymous)
         queue       <- Queue.unbounded[IO, Reply]
         replies     <-
           given Logger[IO] = BaseSuite.logger
@@ -140,20 +133,25 @@ class AuthResolverSuite extends CatsEffectSuite:
         assert(ws.head.contains("malformed"), ws.head)
         assert(!ms.exists(_.message.contains(Secret)), ms)
 
-  test("A well-formed or missing Authorization header logs no warning about its form."):
-    logging(anonymous).flatMap: (r, logged) =>
-      r.resolve(Headers.empty) >> r.resolve(Headers(bearer.get)) >> logged.map(ms => assertEquals(warnings(ms), Vector.empty))
-
-  test("A denied result without credentials logs a warning."):
-    logging(denied("Access denied")).flatMap: (r, logged) =>
-      r.resolve(None) >> logged.map(ms => assertEquals(warnings(ms).length, 1, ms))
+  test("A malformed Authorization header refuses the request and logs a warning."):
+    val request = Credentials.Http(Request[IO]().putHeaders(Header.Raw(CIString("Authorization"), s"@@@ $Secret")))
+    logging(parsingAnonymous).flatMap: (r, logged) =>
+      for
+        result <- r.resolve(request)
+        ms     <- logged
+      yield
+        assertEquals(result, Left("Authorization header is malformed."))
+        val ws = warnings(ms)
+        assertEquals(ws.length, 1, ms)
+        assert(ws.head.contains("HTTP request"), ws.head)
+        assert(!ms.exists(_.message.contains(Secret)), ms)
 
   test("Authenticated and anonymous results log no warning."):
     val ctx = RequestContext(Env("user" -> "bob"))
     for
       (a, la) <- logging(Authenticator[IO](_ => IO.pure(Auth.Authenticated(ctx))))
       (b, lb) <- logging(anonymous)
-      _       <- a.resolve(bearer)
-      _       <- b.resolve(None)
+      _       <- a.resolve(httpRequest)
+      _       <- b.resolve(noPayload)
       ms      <- (la, lb).mapN(_ ++ _)
     yield assertEquals(warnings(ms), Vector.empty)

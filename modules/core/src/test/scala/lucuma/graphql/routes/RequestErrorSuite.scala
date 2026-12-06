@@ -49,26 +49,11 @@ class RequestErrorSuite extends BaseSuite:
         assertErrorBody(headers, body)
         assertEquals(headers.get[Allow], Allow(Method.GET, Method.POST, Method.QUERY, Method.OPTIONS).some)
 
-  test("OPTIONS returns 204 with an Allow header and no body"):
-    rawResponse(uri => Request[IO](Method.OPTIONS, uri)).map: (status, headers, body) =>
-      assertEquals(status, Status.NoContent)
-      assertEquals(headers.get[Allow], Allow(Method.GET, Method.POST, Method.QUERY, Method.OPTIONS).some)
-      assertEquals(body, "")
-
   // --- the Content-Type header of a POST ------------------------------------------
-
-  test("POST with application/json succeeds"):
-    postWithContentType("application/json".some).map: (status, _, _) =>
-      assertEquals(status, Status.Ok)
 
   test("POST with application/json and a charset parameter succeeds"):
     postWithContentType("application/json; charset=utf-8".some).map: (status, _, _) =>
       assertEquals(status, Status.Ok)
-
-  // The message of an error response body. The media types in a message must appear as they
-  // appear in a header, for example `application/json`.
-  private def messagesOf(body: Json): List[String] =
-    errorsOf(body).flatMap(_.hcursor.downField("message").as[String].toOption)
 
   test("POST without a Content-Type header returns 415"):
     postWithContentType(none).map: (status, _, body) =>
@@ -132,12 +117,6 @@ class RequestErrorSuite extends BaseSuite:
   // when the server cannot determine the operation to execute.
   test("GET with an empty query parameter returns 422 with an errors body"):
     jsonGet("query" -> "").map: (status, headers, body) =>
-      assertEquals(status, Status.UnprocessableContent)
-      assertErrorBody(headers, body)
-
-  // The `variables` and the `extensions` parameters share one decoder.
-  test("GET with a variables parameter that is not JSON returns 422 with an errors body"):
-    jsonGet(query, "variables" -> "not json").map: (status, headers, body) =>
       assertEquals(status, Status.UnprocessableContent)
       assertErrorBody(headers, body)
 

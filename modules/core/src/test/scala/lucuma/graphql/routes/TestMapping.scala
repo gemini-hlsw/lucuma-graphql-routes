@@ -29,7 +29,6 @@ object TestMapping extends CirceMapping[IO]:
     }
     type Subscription {
       echo(s: String): String!
-      empty: String!
       ticks: String!
       failing: String!
     }
@@ -52,8 +51,6 @@ object TestMapping extends CirceMapping[IO]:
       RootStream.computeJson("echo"): (_, e) =>
         val r = e.getR[String]("s").map(Json.fromString)
         Stream(r, r, r).covary[IO],
-      RootStream.computeJson("empty"): (_, _) =>
-        Stream.empty.covary[IO],
       // A source stream that never ends, so a test can close the subscription while it runs.
       RootStream.computeJson("ticks"): (_, _) =>
         Stream.awakeEvery[IO](25.milliseconds).as(Result(Json.fromString("tick"))),

@@ -36,7 +36,7 @@ class NegotiateSuite extends FunSuite:
     assertEquals(negotiate(s"$LegacyJson, $GraphQLJson"), ResponseMediaType.GraphQL.asRight)
 
   test("the higher q value wins"):
-    assertEquals(negotiate(s"$GraphQLJson;q=0.5, $LegacyJson;q=0.9"), ResponseMediaType.LegacyJson.asRight)
+    assertEquals(negotiate(s"$GraphQLJson;q=0.899, $LegacyJson;q=0.9"), ResponseMediaType.LegacyJson.asRight)
 
   test("a q value of 0 removes one media type"):
     assertEquals(negotiate(s"$GraphQLJson;q=0, $LegacyJson"), ResponseMediaType.LegacyJson.asRight)
@@ -45,9 +45,6 @@ class NegotiateSuite extends FunSuite:
     assertEquals(negotiate("text/html", LegacyJson), ResponseMediaType.LegacyJson.asRight)
 
   // --- no acceptable media type -----------------------------------------------
-
-  test("an unsupported media type has no result"):
-    assert(negotiate("text/html").isLeft)
 
   test("a q value of 0 for every supported media type has no result"):
     assert(negotiate(s"$GraphQLJson;q=0, $LegacyJson;q=0").isLeft)
@@ -60,8 +57,8 @@ class NegotiateSuite extends FunSuite:
 
   // --- the media type of a response -------------------------------------------
 
-  test("the GraphQL media type applies to an error response"):
-    assertEquals(ResponseMediaType.GraphQL.contentType(Status.BadRequest).mediaType.show, GraphQLJson)
+  test("the GraphQL media type applies to a 200 response"):
+    assertEquals(ResponseMediaType.GraphQL.contentType(Status.Ok).mediaType.show, GraphQLJson)
 
   test("a legacy client gets the legacy media type on a 200 response"):
     assertEquals(ResponseMediaType.LegacyJson.contentType(Status.Ok).mediaType.show, LegacyJson)

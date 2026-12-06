@@ -10,7 +10,6 @@ import cats.syntax.all.*
 import clue.model.StreamingMessage.FromClient
 import clue.model.json.given
 import grackle.Mapping
-import grackle.QueryCompiler.IntrospectionLevel
 import grackle.Result
 import grackle.circe.CirceMapping
 import grackle.syntax.*
@@ -161,7 +160,7 @@ class GraphQLMetricsSuite extends CatsEffectSuite:
 
   test("A subscription over HTTP counts as one error of the response."):
     metricsOf(SemconvMapping): service =>
-      new HttpRouteHandler(service, RequestContext.empty, IntrospectionLevel.Full, ResponseMediaType.GraphQL)
+      new HttpRouteHandler(service, RequestContext.empty, RoutesConfig.Default, ResponseMediaType.GraphQL)
         .oneOffGet("subscription { events }", None, None, None)
         .map(response => assertEquals(response.status, Status.UnprocessableContent))
     .map: ms =>

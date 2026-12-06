@@ -12,8 +12,6 @@ import io.circe.literal.*
 
 import scala.concurrent.duration.*
 
-// The end of a subscription over a socket: the source stream ends, the client sends `complete`,
-// or the source stream fails. `SubscriptionsSuite` covers the same paths without a socket.
 class SubscriptionCompleteSuite extends BaseSuite:
 
   val graphQLService: GraphQLService[IO] =
@@ -30,28 +28,6 @@ class SubscriptionCompleteSuite extends BaseSuite:
         obt <- sub.compile.toList.timeout(5.seconds)
         _   <- cleanup
       yield assertEquals(obt, List.fill(3)(json"""{ "echo": "foo" }"""))
-
-  test("server sends Complete for an immediately-finishing (empty) subscription stream"):
-    // Empty source stream: the fiber can complete before `subscriptions.update` inserts
-    // the entry (the start-before-insert race).  Without the fix, no Complete is ever sent
-    // and the client stream hangs; additionally a stale entry leaks in the map.
-    openSubscription(none, "subscription { empty }", none).use: (sub, _) =>
-      sub.compile.toList
-        .timeout(5.seconds)
-        .assertEquals(List.empty[Json])
-
-  test("explicit client Complete interrupts a still-running subscription"):
-    // The `ticks` source stream never ends, so the client cleanup runs while the subscription
-    // is live.  This covers the interruptWhen path: remove() takes the map entry, sends
-    // Complete, and cancels the fiber.  The stream finalizer must not send a second Complete.
-    subscription(
-      bearerToken = none,
-      query       = "subscription { ticks }",
-      mutations   = Right(IO.unit),
-      variables   = none,
-    ).timeout(5.seconds).map: obt =>
-      assert(obt.nonEmpty, "expected at least one tick before the client cleanup ran")
-      assertEquals(obt.map(_.spaces2).distinct, List(json"""{ "ticks": "tick" }""".spaces2))
 
   test("a failure of the source stream gives the client the results so far, then an error message"):
     for

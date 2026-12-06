@@ -6,31 +6,95 @@ This provides GraphQL routing via http (queries/mutations only), and via the Ato
 libraryDependencies += "edu.gemini" %% "lucuma-graphql-routes" % <version>
 ```
 
-The `HttpRoutes` that this library builds run one `GraphQLService` for the life of the server. An `Authenticator` turns the credentials of a request into an `Auth` result. Build the service once, build the authenticator, and pass both to `Routes.forService`.
+`GraphQLRoutes` builds the http4s routes of one Grackle `Mapping`. It takes three arguments:
 
-A `Tracer[F]` and a `Meter[F]` from [otel4s](https://typelevel.org/otel4s/) must be in scope to build the service. If you do not collect metrics, use `Meter.noop[F]`.
+- the `Mapping`
+- an `Authenticator`, which turns the credentials of a client into an `Auth` result
+- a `RoutesConfig` configuration case class.
 
-A service with no authentication:
+Build one `GraphQLRoutes` when the server starts. The `Logger[F]`, `Tracer[F]` and `Meter[F]` must be in scope. The `Logger[F]` comes from [log4cats](https://typelevel.org/log4cats/). The `Tracer[F]` and `Meter[F]` come from [otel4s](https://typelevel.org/otel4s/). If you do not collect traces or metrics, use `Tracer.noop[F]` and `Meter.noop[F]`.
+
+Routes with no authentication:
 
 ```scala
 for
-  service <- GraphQLService[F](myMapping)
-yield (wsb: WebSocketBuilder2[F]) => Routes.forOpenService(service, wsb)
+  graphQL <- GraphQLRoutes(myMapping, Authenticator.open).toResource
+  server  <- EmberServerBuilder
+               .default[IO]
+               .withHttpWebSocketApp(wsb => graphQL.routes(wsb).orNotFound)
+               .build
+yield server
 ```
 
-A service that authenticates with a bearer token, and that lets an anonymous client read the schema:
+`GraphQLRoutes` gives two sets of routes:
+
+- `routes(wsBuilder)` has the GraphQL endpoint, the web socket endpoint and the playground.
+- `httpRoutes` has the GraphQL endpoint and the playground. Use it when the server has no `WebSocketBuilder2`. Subscriptions are not available.
+
+`GraphQLRoutes.apply` validates the mapping and raises `ValidationException` in `F` if it is not valid. `GraphQLRoutes.unvalidated` skips the validation.
+
+Routes that authenticate with a bearer token. An anonymous client can still read the schema:
 
 ```scala
 val authenticator: Authenticator[F] =
-  Authenticator.fromOptionF(_.flatTraverse(ssoClient.get).map(_.map(u => RequestContext(Env("user" -> u)))))
+  Authenticator.authorization:
+    _.flatTraverse(ssoClient.get).map(user => Auth.fromOption(user.map(u => RequestContext(Env("user" -> u)))))
 
-for
-  service <- GraphQLService[F](myMapping)
-  auth    <- authenticator.cached(5.minutes)
-yield (wsb: WebSocketBuilder2[F]) => Routes.forService(service, auth, wsb)
+GraphQLRoutes(myMapping, authenticator)
 ```
 
 If the client sends no token, the routes serve the schema and refuse every other request. Set `RoutesConfig.anonymous` to change this policy.
+
+To serve two mappings from one server, give each one its own path. `RoutesConfig.singlePath` puts all three endpoints at one path:
+
+```scala
+for
+  starWars <- GraphQLRoutes(starWarsMapping, Authenticator.open, RoutesConfig.singlePath("starwars"))
+  world    <- GraphQLRoutes(worldMapping, Authenticator.open, RoutesConfig.singlePath("world"))
+yield starWars.httpRoutes <+> world.httpRoutes
+```
+
+### Authentication
+
+An `Authenticator` has one method:
+
+```scala
+def authenticate(credentials: Credentials[F]): F[Auth]
+```
+
+`Credentials` has two cases:
+
+- `Credentials.Http(request)` is the HTTP request of a query or a mutation. Read headers or cookies, not the body. The routes read the body after authentication.
+- `Credentials.WebSocket(payload)` is the payload of the `connection_init` message of a web socket, or `None` if it has none.
+
+`credentials.authorization` gives the raw `Authorization` value of either case, as an `Option[String]`.
+
+The `Authenticator` object has two helpers:
+
+- `Authenticator.authorization(f)` parses `credentials.authorization`, and gives `f` the result as an `Option[Authorization]`. A value that does not parse gives `Auth.Denied`, and `f` does not run.
+- `Authenticator.open` accepts every client.
+
+Write your own function for other cases. This example reads an API key:
+
+```scala
+val authenticator: Authenticator[F] =
+  Authenticator: credentials =>
+    val key = credentials match
+      case Credentials.WebSocket(payload) => payload.flatMap(_("apiKey")).flatMap(_.asString)
+      case Credentials.Http(request)      => request.headers.get(ci"X-Api-Key").map(_.head.value)
+    key.fold(Auth.Anonymous.pure[F])(lookupApiKey)
+```
+
+`AuthCache.cached` puts a cache in front of an authenticator. You supply the function that gives the cache key. For an authenticator from `Authenticator.authorization`, the key is `_.authorization`:
+
+```scala
+for
+  cached  <- AuthCache.cached(Authenticator.authorization(ssoLookup), AuthCacheConfig(5.minutes))(_.authorization)
+  graphQL <- GraphQLRoutes(myMapping, cached).toResource
+yield graphQL
+```
+
+Clients with the same key get the same result, so the key must cover every credential value that your authenticator reads. The cache keeps each result for `ttl`. Failures are never cached. `Auth.Denied` results are cached only if `cacheDenials` is set. The result is a `Resource`.
 
 A mapping reads the user of the request out of the env:
 
@@ -42,7 +106,9 @@ override val selectElaborator = SelectElaborator:
 
 Put the user in the env of the `RequestContext` that the authenticator returns. The routes pass that env to `compiler.compile` and to `interpreter.run`.
 
-The resulting `HttpRoutes` will serve the following endpoints:
+### Endpoints
+
+The routes serve the following endpoints:
 
 - `Root / "graphql"` using the [Serving over HTTP](https://http-spec.graphql.org/draft/) specification.
 - `Root / "ws"` using the [GraphQL over WebSocket Protocol](https://github.com/enisdenjo/graphql-ws/blob/HEAD/PROTOCOL.md) specification.
@@ -50,7 +116,34 @@ The resulting `HttpRoutes` will serve the following endpoints:
 
 The `"graphql"`, `"ws"`, and `"playground.html"` segments are defaults. To use different values, set the fields of `RoutesConfig`.
 
-Two or three endpoints can have the same path. For example, `RoutesConfig(graphQLPath = "graphql", wsPath = "graphql", playgroundPath = "graphql")` serves all three endpoints at `/graphql`.
+Two or three endpoints can share a path. For example, `RoutesConfig.singlePath("graphql")` serves all three endpoints at `/graphql`.
+
+## Migration from 0.18
+
+`GraphQLRoutes` is now the one entry point. `RoutesConfig` is the one configuration object.
+An `Authenticator` gets the full `Credentials` of the client.
+
+| 0.18                                                              | 0.19                                                                        |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `GraphQLService[F](mapping)`                                      | `GraphQLRoutes(mapping, authenticator, config)`                             |
+| `GraphQLService.unvalidated[F](mapping)`                          | `GraphQLRoutes.unvalidated(mapping, authenticator, config)`                 |
+| `Routes.forService(service, authenticator, wsb, config)`          | `graphQLRoutes.routes(wsb)`                                                 |
+| `Routes.forOpenService(service, wsb, config)`                     | `GraphQLRoutes(mapping, Authenticator.open, config)`, then `.routes(wsb)`   |
+| Routes for a server with no web socket                            | `graphQLRoutes.httpRoutes`                                                  |
+| The same value for the three paths of `RoutesConfig`              | `RoutesConfig.singlePath(path)`                                             |
+| `WsRouteHandler.DefaultKeepAlive`                                 | `RoutesConfig.DefaultKeepAlive`                                             |
+| The `slowQueryAfter` parameter of `GraphQLService`                | `RoutesConfig.slowQueryAfter`                                               |
+| `GraphQLService.DefaultSlowQueryAfter`                            | `RoutesConfig.DefaultSlowQueryAfter`                                        |
+| `Authenticator(f)` with `f: Option[Authorization] => F[Auth]`     | `Authenticator.authorization(f)`                                            |
+| `Authenticator.fromOptionF(f)`                                    | `Authenticator.authorization(h => f(h).map(Auth.fromOption))`               |
+| `authenticator.cached(ttl)`, in `F`                               | `AuthCache.cached(authenticator, AuthCacheConfig(ttl))(_.authorization)`    |
+| `authenticator.cachedWith(cache)` and the `AuthCache` trait       | removed                                                                     |
+
+A malformed `Authorization` header now gives status 403. In 0.18, the client continued with no
+credentials.
+
+The public API is `GraphQLRoutes`, `RoutesConfig`, `AnonymousPolicy`, `Authenticator`,
+`Credentials`, `Auth`, `RequestContext`, `AuthCache` and `AuthCacheConfig`. All other types are private, for example `GraphQLService` and `Routes`.
 
 ## Migration from 0.15
 
@@ -72,7 +165,7 @@ your authenticator returns.
 
 ## Tracing
 
-This library uses [otel4s](https://typelevel.org/otel4s/) for OpenTelemetry tracing. A `Tracer[F]` must be in scope when constructing routes. The spans follow the proposed GraphQL semantic conventions ([semantic-conventions#3515](https://github.com/open-telemetry/semantic-conventions/pull/3515)). The proposal is in development, so the spans can change with it.
+This library uses [otel4s](https://typelevel.org/otel4s/) for OpenTelemetry tracing. A `Tracer[F]` must be in scope when you build a `GraphQLRoutes`. The spans follow the proposed GraphQL semantic conventions ([semantic-conventions#3515](https://github.com/open-telemetry/semantic-conventions/pull/3515)). The proposal is still in development, so the spans can change.
 
 Each operation produces this span tree:
 
@@ -86,7 +179,7 @@ query | mutation | subscription      graphql.processing.type = request
 - The root span starts as `GraphQL Operation`, and takes the operation type as name once the document parses. A document that parses but fails validation still gives the type of the operation that it selects. Over a web socket, the root span lasts as long as the subscription.
 - Over HTTP, the root span has kind `Internal`, because the HTTP server span is the server span. Over a web socket, no HTTP server span encloses the operation, so the root span has kind `Server`. The proposal gives `Internal` for all transports. The merged GraphQL conventions give `Server`.
 - The root span has `graphql.operation.type`, `graphql.operation.name` (if not empty), `graphql.document.hash` (`sha256:<hex>`), and the `RequestContext` attributes. Over a web socket, it also has `connection.fromclient.id`.
-- The full document goes in `graphql.document.full` only on an internal error, or when the operation runs for `slowQueryAfter` or longer.
+- The full document goes in `graphql.document.full` only on an internal error, or when the operation runs for `RoutesConfig.slowQueryAfter` or longer.
 - Grackle parsing, validation and variable coercing are in one validation span.
 - Each GraphQL error is a `graphql.error` event, with at most 10 events per span. An event has `graphql.error.message`, and `graphql.document.locations`, `graphql.field.path` and `graphql.error.code` if the error has them. Errors caused by an exception also have `exception.type` and `exception.message`.
 - A span with errors has status `Error`, `graphql.error.count` and `error.type`. The `error.type` is the `code` of the first error, else `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_FAILED`, `GRAPHQL_EXECUTION_FAILED`, or the exception class name.
@@ -97,7 +190,7 @@ query | mutation | subscription      graphql.processing.type = request
 
 ## Metrics
 
-The service records three metrics from the same proposal, with the attributes `graphql.operation.type` (once the document parses) and `error.type` (on error). The proposal makes `graphql.operation.name` opt-in, because clients can send any name. This library does not record it.
+The routes record three metrics from the same proposal. Their attributes are `graphql.operation.type` (once the document parses) and `error.type` (on error). The proposal makes `graphql.operation.name` opt-in, because clients can send any name. This library does not record it.
 
 | Metric                                | Instrument               | Value                                                                                         |
 | ------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------- |
