@@ -74,7 +74,7 @@ object BaseSuite:
   )(using Logger[IO], Tracer[IO]): Resource[IO, (Connection[IO], Queue[IO, Reply])] =
     for
       queue <- Resource.eval(Queue.unbounded[IO, Reply])
-      conn  <- Connection[IO](new AuthResolver(service, authenticator, config), queue)
+      conn  <- Connection[IO](new AuthResolver(service, authenticator, config), queue, InternalErrors[IO])
     yield (conn, queue)
 
   // a runtime that is constructed the same as global, but lets us see unhandled errors (above)

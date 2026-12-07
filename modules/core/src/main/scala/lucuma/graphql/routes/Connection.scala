@@ -209,6 +209,7 @@ private[routes] object Connection {
     send:   Reply => F[Unit],
     poll:   Poll[F],
     config: RoutesConfig,
+    errors: InternalErrors[F],
     state:  ConnectionState.Connected[F],
     event:  Event[F]
   ): Transition[F] = {
@@ -225,7 +226,7 @@ private[routes] object Connection {
         close(GraphQLWSError.TooManyInitializationRequests.some)
 
       case Event.Start(id, request) =>
-        (state, startOperation(send, config, state, id, request))
+        (state, startOperation(send, config, errors, state, id, request))
 
       case Event.Stop(id) =>
         state.staying(poll(state.subscriptions.remove(id)))
@@ -274,6 +275,7 @@ private[routes] object Connection {
   private def startOperation[F[_]: {MonadThrow as F, Tracer as T}](
     send:    Reply => F[Unit],
     config:  RoutesConfig,
+    errors:  InternalErrors[F],
     state:   ConnectionState.Connected[F],
     id:      String,
     request: GraphQLRequest[JsonObject]
@@ -304,7 +306,10 @@ private[routes] object Connection {
           case Failure(ps)        =>
             (send(Reply.Send(Error(id, mkGraphqlErrors(ps)))) >> trace.end).as(none[GraphQLWSError])
           case InternalError(err) =>
-            (send(Reply.Send(Error(id, mkGraphqlErrors(err)))) >> trace.end).as(none[GraphQLWSError])
+            errors
+              .graphQLErrors(err, s"web socket operation $id")
+              .flatMap(es => send(Reply.Send(Error(id, es))) >> trace.end)
+              .as(none[GraphQLWSError])
         }.onError { case _ => trace.end }
 
       // No server span of the HTTP server encloses the operation, so the root span is the server span.
@@ -320,15 +325,17 @@ private[routes] object Connection {
 
   def apply[F[_]: {Temporal, Logger, Tracer as T}](
     resolver:   AuthResolver[F],
-    replyQueue: Queue[F, Reply]
+    replyQueue: Queue[F, Reply],
+    errors:     InternalErrors[F]
   ): Resource[F, Connection[F]] =
     Supervisor[F].flatMap(supervisor =>
-      Resource.make(build(resolver, replyQueue, supervisor))(_.close)
+      Resource.make(build(resolver, replyQueue, errors, supervisor))(_.close)
     )
 
   private def build[F[_]: {Temporal as F, Logger, Tracer as T}](
     resolver:   AuthResolver[F],
     replyQueue: Queue[F, Reply],
+    errors:     InternalErrors[F],
     supervisor: Supervisor[F]
   ): F[Connection[F]] = {
 
@@ -353,7 +360,7 @@ private[routes] object Connection {
                 handlePendingInit(reply, cp => poll(authorize(cp)), event)
               case s @ ConnectionState.Initializing()     => handleInitializing(reply, s, event)
               case s @ ConnectionState.Connected(_, _, _) =>
-                handleConnected(reply, poll, resolver.config, s, event)
+                handleConnected(reply, poll, resolver.config, errors, s, event)
               case s @ ConnectionState.Closed()           => handleClosed(s, event)
             }
           }
@@ -380,7 +387,7 @@ private[routes] object Connection {
               case Right((svc, ctx)) =>
                 T.withCurrentSpanOrNoop:
                   _.addAttributes(ctx.attributes) >>
-                    Subscriptions(supervisor, msg => reply(Reply.Send(msg)))
+                    Subscriptions(supervisor, msg => reply(Reply.Send(msg)), errors)
                       .flatMap(s => handle(Event.Initialized(svc, ctx, s)))
                       .as(none[GraphQLWSError])
 

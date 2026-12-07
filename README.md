@@ -118,6 +118,10 @@ The `"graphql"`, `"ws"`, and `"playground.html"` segments are defaults. To use d
 
 Two or three endpoints can share a path. For example, `RoutesConfig.singlePath("graphql")` serves all three endpoints at `/graphql`.
 
+### Internal errors
+
+An internal error is a `Result.InternalError`, or an exception that the mapping raises. The client never gets the message of its exception, because that message can hold internal details such as an SQL statement and its bound values. The client gets `Internal error (reference 3f9c2a1b).` instead. The log gets the exception at level `ERROR`, under the same reference. Over HTTP, the status is 500. Over a web socket, the message is a terminal `error` message for the operation.
+
 ## Migration from 0.18
 
 `GraphQLRoutes` is now the one entry point. `RoutesConfig` is the one configuration object.

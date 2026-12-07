@@ -77,7 +77,8 @@ private[routes] object Subscriptions {
 
   def apply[F[_]: {Concurrent, Logger as L}](
     supervisor: Supervisor[F],
-    send:       FromServer => F[Unit]
+    send:       FromServer => F[Unit],
+    errors:     InternalErrors[F]
   ): F[Subscriptions[F]] =
 
     Ref[F].of(Map.empty[String, Subscription[F]]).map { subscriptions =>
@@ -132,7 +133,7 @@ private[routes] object Subscriptions {
           errorSent: Ref[F, Boolean],
           removeOwn: F[Boolean]
         ): Pipe[F, Result[Json], Unit] =
-          _.map(mkFromServer(_, id))
+          _.evalMap(mkFromServer(_, id, errors))
             .takeThrough(_.isRight)
             .evalMap {
               case Left(e)  => (send(e) *> errorSent.set(true) *> removeOwn.void).uncancelable
@@ -167,7 +168,10 @@ private[routes] object Subscriptions {
                              events.through(replySink(id, errorSent, removeOwn)))
                              .onFinalizeCase {
                                case ExitCase.Succeeded  => sendLast(Complete(id))
-                               case ExitCase.Errored(t) => sendLast(Error(id, mkGraphqlErrors(t)))
+                               case ExitCase.Errored(t) =>
+                                 errors
+                                   .graphQLErrors(t, s"web socket operation $id")
+                                   .flatMap(es => sendLast(Error(id, es)))
                                case ExitCase.Canceled   => removeOwn.void
                              }
                              .compile

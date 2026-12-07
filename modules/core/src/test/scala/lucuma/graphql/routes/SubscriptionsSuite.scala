@@ -52,7 +52,7 @@ class SubscriptionsSuite extends CatsEffectSuite:
       Supervisor[IO].use: sup =>
         for
           (rec, send) <- recorder
-          subs        <- Subscriptions[IO](sup, send)
+          subs        <- Subscriptions[IO](sup, send, InternalErrors[IO])
           _           <- io(subs, rec.get)
         yield ()
 

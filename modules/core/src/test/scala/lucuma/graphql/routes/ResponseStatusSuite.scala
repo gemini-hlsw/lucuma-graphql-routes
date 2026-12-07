@@ -132,6 +132,7 @@ class ResponseStatusSuite extends BaseSuite:
         assertEquals(status, Status.InternalServerError)
         assertErrorBody(headers, body)
         assert(!body.noSpaces.contains(secret), body.spaces2)
+        assert(messagesOf(body).forall(_.matches(InternalErrorSuite.ClientMessage.regex)), body.spaces2)
 
   // --- request errors ---------------------------------------------------------
 
