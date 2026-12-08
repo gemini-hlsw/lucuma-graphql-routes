@@ -3,7 +3,7 @@
 
 package lucuma.graphql.routes
 
-import cats.Monad
+import cats.MonadThrow
 import cats.data.NonEmptyList
 import cats.effect.Sync
 import cats.syntax.all.*
@@ -19,16 +19,22 @@ import java.util.UUID
  * with a short reference instead, and the log gets the full exception with the same reference.
  * `newUuid` gives the random UUID that a reference comes from.
  */
-private[routes] final class InternalErrors[F[_]: {Monad, Logger as L}](newUuid: F[UUID]):
+private[routes] final class InternalErrors[F[_]: {MonadThrow, Logger as L}](newUuid: F[UUID]):
 
   /**
    * Logs `err` under a new reference, with `context` to say where it happened. Returns the message
    * for the client.
+   *
+   * This never fails, because the caller still has to send the client its error message. If the
+   * reference cannot be made or logged, the message is `FallbackMessage`, which has no reference:
+   * one that is not in the log would not help anyone.
    */
   def report(err: Throwable, context: => String): F[String] =
-    newUuid.flatMap: uuid =>
-      val ref = uuid.toString.take(InternalErrors.ReferenceLength)
-      L.error(err)(s"Internal error $ref: $context").as(InternalErrors.clientMessage(ref))
+    newUuid
+      .map(_.toString.take(InternalErrors.ReferenceLength))
+      .flatMap: ref =>
+        L.error(err)(s"Internal error $ref: $context").as(InternalErrors.clientMessage(ref))
+      .handleError(_ => InternalErrors.FallbackMessage)
 
   /** Like `report`, as the errors of a GraphQL response. */
   def graphQLErrors(err: Throwable, context: => String): F[GraphQLErrors] =
@@ -49,3 +55,6 @@ private[routes] object InternalErrors:
   /** The message that the client gets for the internal error with reference `ref`. */
   def clientMessage(ref: String): String =
     s"Internal error (reference $ref)."
+
+  /** The message that the client gets when the error cannot be reported with a reference. */
+  val FallbackMessage: String = "Internal error."
