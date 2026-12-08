@@ -3,6 +3,7 @@
 
 package lucuma.graphql.routes
 
+import cats.Applicative
 import cats.data.Ior
 import cats.data.NonEmptyChain
 import cats.data.NonEmptyList
@@ -43,13 +44,16 @@ private[routes] def mkGraphqlError(p: Problem): GraphQLError =
 private[routes] def mkGraphqlErrors(problems: NonEmptyChain[Problem]): GraphQLErrors =
   problems.toNonEmptyList.map(mkGraphqlError)
 
-private[routes] def mkGraphqlErrors(error: Throwable): GraphQLErrors =
-  NonEmptyList.one(mkGraphqlError(Problem(s"Internal Error: ${error.getMessage}")))
-
-private[routes] def mkFromServer(r: Result[Json], id: String): Either[FromServer.Error, FromServer.Next] =
+// The message for the client of operation `id`. An internal error goes to `errors`, so the client
+// never sees the message of its exception.
+private[routes] def mkFromServer[F[_]: Applicative](
+  r:      Result[Json],
+  id:     String,
+  errors: InternalErrors[F]
+): F[Either[FromServer.Error, FromServer.Next]] =
   r match {
-    case Success(json)      => FromServer.Next(id, GraphQLResponse(json.rightIor)).asRight
-    case Warning(ps, json)  => FromServer.Next(id, GraphQLResponse(Ior.both(mkGraphqlErrors(ps), json))).asRight
-    case Failure(ps)        => FromServer.Error(id, mkGraphqlErrors(ps)).asLeft
-    case InternalError(err) => FromServer.Error(id, mkGraphqlErrors(err)).asLeft
+    case Success(json)      => FromServer.Next(id, GraphQLResponse(json.rightIor)).asRight.pure[F]
+    case Warning(ps, json)  => FromServer.Next(id, GraphQLResponse(Ior.both(mkGraphqlErrors(ps), json))).asRight.pure[F]
+    case Failure(ps)        => FromServer.Error(id, mkGraphqlErrors(ps)).asLeft.pure[F]
+    case InternalError(err) => errors.graphQLErrors(err, s"web socket operation $id").map(FromServer.Error(id, _).asLeft)
   }

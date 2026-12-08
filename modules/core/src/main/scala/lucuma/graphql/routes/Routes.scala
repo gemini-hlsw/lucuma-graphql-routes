@@ -83,8 +83,11 @@ private[routes] object Routes {
         )
       else Async[F].unit
 
-    // The handler depends on the resolver alone, so one instance serves every socket.
-    val wsHandler = new WsRouteHandler(resolver, config.keepAlive)
+    // Every route reports unexpected errors the same way.
+    val errors = InternalErrors[F]
+
+    // The handler holds no per-socket state, so one instance serves every socket.
+    val wsHandler = new WsRouteHandler(resolver, config.keepAlive, errors)
 
     // The specification encodes the `variables` and the `extensions` parameters of a GET request
     // as a JSON object in a string.
@@ -105,8 +108,9 @@ private[routes] object Routes {
     // every status. An unexpected error gives status 500 with a generic message and no data. The
     // cause goes to the log, not to the client.
     def internalErrorResponse(t: ResponseMediaType)(err: Throwable): F[Response[F]] =
-      L.error(err)("Internal error in GraphQL request handling.") *>
-        t.errorResponse[F](InternalServerError, "Internal server error.").pure[F]
+      errors
+        .report(err, "GraphQL request over HTTP")
+        .map(t.errorResponse[F](InternalServerError, _))
 
     // Select the media type of the response. The specification requires status 406 when the
     // server supports no media type that the client accepts. This is the error boundary of every
@@ -454,7 +458,8 @@ private[routes] object WsRouteHandler {
 
 private[routes] class WsRouteHandler[F[_]: {Temporal as F, Logger as L, Tracer as T}](
   resolver:  AuthResolver[F],
-  keepAlive: FiniteDuration
+  keepAlive: FiniteDuration,
+  errors:    InternalErrors[F]
 ) {
   import WsRouteHandler.SubprotocolHeaders
   import WsRouteHandler.closeReason
@@ -521,7 +526,7 @@ private[routes] class WsRouteHandler[F[_]: {Temporal as F, Logger as L, Tracer a
     val sendReceive: Pipe[F, WebSocketFrame, WebSocketFrame] = in =>
       for {
         replyQueue <- Stream.eval(Queue.unbounded[F, Reply])
-        connection <- Stream.resource(Connection(resolver, replyQueue))
+        connection <- Stream.resource(Connection(resolver, replyQueue, errors))
         frame      <- replies(replyQueue).mergeHaltBoth(in.through(receive(connection)))
       } yield frame
 

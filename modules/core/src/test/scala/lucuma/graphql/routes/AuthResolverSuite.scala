@@ -123,7 +123,7 @@ class AuthResolverSuite extends CatsEffectSuite:
         queue       <- Queue.unbounded[IO, Reply]
         replies     <-
           given Logger[IO] = BaseSuite.logger
-          Connection[IO](r, queue).use: conn =>
+          Connection[IO](r, queue, InternalErrors[IO]).use: conn =>
             conn.receive(FromClient.ConnectionInit(props.some)) >> IO.sleep(1.second) >> queue.tryTakeN(none)
         ms          <- logged
       yield

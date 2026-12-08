@@ -42,4 +42,7 @@ class SubscriptionCompleteSuite extends BaseSuite:
       err      <- errorRef.get
     yield
       assertEquals(results, List(json"""{"failing":"first"}""", json"""{"failing":"second"}"""))
-      assert(err.exists(_.errors.head.message.contains("Internal Error")), s"expected an Internal Error via onError, got: $err")
+      val message = err.map(_.errors.head.message)
+      assert(message.exists(_.matches(InternalErrorSuite.ClientMessage.regex)), s"expected an internal error via onError, got: $err")
+      // TestMapping's `failing` raises "boom", which must not reach the client.
+      assert(!message.exists(_.contains("boom")), s"the client got the exception message: $err")
