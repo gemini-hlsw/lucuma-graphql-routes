@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> This library has been upstreamed into the [grackle](https://typelevel.org/grackle/) `grackle-http4s` module
+
 # lucuma-graphql-routes
 
 This provides GraphQL routing via http (queries/mutations only), and via the Atom-based WebSocket protocol (all). This project will probably become a part of the [Clue](https://github.com/gemini-hlsw/clue) project, which provides a GraphQL client for the above protocols.
